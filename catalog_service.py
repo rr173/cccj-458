@@ -29,6 +29,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+# 以脚本方式（python3 /path/catalog_service.py）启动时，本模块名是 __main__；
+# 而 admission_service 通过 `import catalog_service` 导入会得到另一份模块对象，
+# 造成两个 ApiError 类身份不同、异常无法被 except 捕获。这里登记别名，
+# 让两种导入路径指向同一个已加载模块。
+if __name__ == "__main__":
+    sys.modules.setdefault("catalog_service", sys.modules[__name__])
+
+# 以脚本方式启动时，sys.path[0] 是脚本所在目录；再显式补一次，
+# 保证同目录的 admission_service 可被懒加载导入。
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
 MAX_BODY_BYTES = 20 * 1024 * 1024
 DEFAULT_LIBRARIAN_TOKEN = os.environ.get(
     "CATALOG_LIBRARIAN_TOKEN", "dev-librarian-token"
@@ -242,6 +255,85 @@ CREATE TABLE IF NOT EXISTS release_permits (
 
 CREATE INDEX IF NOT EXISTS idx_permits_work ON release_permits(work_id, status);
 CREATE INDEX IF NOT EXISTS idx_permits_venue ON release_permits(custodian_venue_id);
+
+-- ---------------------------------------------------------------------------
+-- 入场域：场次、参观团整团预约、入场台分批授权与断网流水补传
+-- （表结构与领域逻辑见 admission_service.py）
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS adm_sessions (
+    session_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    capacity INTEGER NOT NULL CHECK (capacity > 0),
+    created_at TEXT NOT NULL,
+    order_seq INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS adm_stations (
+    station_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    order_seq INTEGER NOT NULL
+);
+
+-- 入场台办理令牌。复用 tokens 的 venue 角色承载认证，但 tokens.venue_id
+-- 外键指向物流 venues 表，入场台身份另由本表映射。
+CREATE TABLE IF NOT EXISTS adm_station_tokens (
+    token TEXT PRIMARY KEY,
+    station_id TEXT NOT NULL REFERENCES adm_stations(station_id),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS adm_batches (
+    batch_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES adm_sessions(session_id),
+    station_id TEXT NOT NULL REFERENCES adm_stations(station_id),
+    quota INTEGER NOT NULL CHECK (quota > 0),
+    signed_secret TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'closed')),
+    closed_seq INTEGER,
+    created_at TEXT NOT NULL,
+    order_seq INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_adm_batches_session ON adm_batches(session_id);
+CREATE INDEX IF NOT EXISTS idx_adm_batches_station ON adm_batches(station_id);
+
+CREATE TABLE IF NOT EXISTS adm_bookings (
+    booking_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES adm_sessions(session_id),
+    group_id TEXT NOT NULL,
+    party_size INTEGER NOT NULL CHECK (party_size > 0),
+    status TEXT NOT NULL CHECK (status IN ('confirmed', 'cancelled')),
+    request_id TEXT UNIQUE,
+    created_at TEXT NOT NULL,
+    confirmed_seq INTEGER NOT NULL,
+    cancelled_seq INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_adm_bookings_session
+    ON adm_bookings(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_adm_bookings_group
+    ON adm_bookings(group_id, status);
+
+CREATE TABLE IF NOT EXISTS adm_station_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT NOT NULL REFERENCES adm_batches(batch_id),
+    station_id TEXT NOT NULL,
+    local_seq INTEGER NOT NULL,
+    event_kind TEXT NOT NULL CHECK (event_kind IN ('admission', 'return')),
+    people INTEGER NOT NULL CHECK (people >= 0),
+    admitted_snapshot INTEGER,
+    returned_snapshot INTEGER,
+    is_final INTEGER NOT NULL DEFAULT 0 CHECK (is_final IN (0, 1)),
+    all_serials_json TEXT,
+    payload_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    order_seq INTEGER NOT NULL,
+    UNIQUE (batch_id, local_seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_adm_events_batch ON adm_station_events(batch_id);
 """
 
 
@@ -362,6 +454,17 @@ def init_db(db_path: str | Path) -> None:
                 """
             )
         conn.executescript(SCHEMA)
+        # 入场域结班单完整流水号清单是后加列，旧库手动补齐。
+        adm_event_columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(adm_station_events)"
+            ).fetchall()
+        }
+        if adm_event_columns and "all_serials_json" not in adm_event_columns:
+            conn.execute(
+                "ALTER TABLE adm_station_events ADD COLUMN all_serials_json TEXT"
+            )
         conn.execute(
             """
             INSERT OR IGNORE INTO tokens(token, role, label, created_at)
@@ -370,7 +473,7 @@ def init_db(db_path: str | Path) -> None:
             (DEFAULT_LIBRARIAN_TOKEN, now_iso()),
         )
         conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2')"
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '3')"
         )
     finally:
         conn.close()
@@ -449,6 +552,29 @@ def authenticate(
             403,
             "FORBIDDEN",
             f"该接口需要 {required_role} 角色令牌",
+            {"token_role": row["role"]},
+        )
+    return row
+
+
+def _authenticate_any(
+    handler: BaseHTTPRequestHandler,
+    conn: sqlite3.Connection,
+    roles: tuple[str, ...],
+) -> sqlite3.Row:
+    token = bearer_token(handler)
+    if not token:
+        raise ApiError(401, "UNAUTHENTICATED", "缺少 Bearer 访问令牌")
+    row = conn.execute(
+        "SELECT * FROM tokens WHERE token = ?", (token,)
+    ).fetchone()
+    if row is None:
+        raise ApiError(401, "INVALID_TOKEN", "访问令牌无效")
+    if row["role"] not in roles:
+        raise ApiError(
+            403,
+            "FORBIDDEN",
+            f"该接口需要以下角色之一: {', '.join(roles)}",
             {"token_role": row["role"]},
         )
     return row
@@ -3381,7 +3507,109 @@ class CatalogHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if self._route_admission(conn, method, path):
+            return
+
         raise NotFoundError(f"未知接口: {method} {path}")
+
+    def _route_admission(self, conn, method: str, path: str) -> bool:
+        """入场域路由。懒加载 admission_service，避免模块循环导入。"""
+        import admission_service as adm
+
+        # 馆员：场次、入场台、分批授权、总览
+        if path == "/api/admin/admission/sessions" and method == "POST":
+            authenticate(conn, self, "librarian")
+            self._send(201, adm.create_session(conn, self._read_json()))
+            return True
+
+        if path == "/api/admin/admission/sessions" and method == "GET":
+            authenticate(conn, self, "librarian")
+            self._send(200, adm.list_sessions(conn))
+            return True
+
+        overview_match = re.fullmatch(
+            r"/api/admin/admission/sessions/([^/]+)", path
+        )
+        if overview_match and method == "GET":
+            authenticate(conn, self, "librarian")
+            self._send(
+                200,
+                adm.session_overview(conn, overview_match.group(1)),
+            )
+            return True
+
+        if path == "/api/admin/admission/stations" and method == "POST":
+            authenticate(conn, self, "librarian")
+            self._send(201, adm.register_station(conn, self._read_json()))
+            return True
+
+        if path == "/api/admin/admission/batches" and method == "POST":
+            authenticate(conn, self, "librarian")
+            self._send(201, adm.authorize_batch(conn, self._read_json()))
+            return True
+
+        station_batches_match = re.fullmatch(
+            r"/api/admin/admission/stations/([^/]+)/batches", path
+        )
+        if station_batches_match and method == "GET":
+            # 馆员或该入场台自身均可读取（离线台据此取得带签名授权包）。
+            token_row = _authenticate_any(self, conn, ("librarian", "venue"))
+            if token_row["role"] == "venue":
+                station_id = adm.station_id_from_token(conn, token_row)
+                if station_id != station_batches_match.group(1):
+                    raise ApiError(403, "FORBIDDEN", "只能读取本站的授权批次")
+            self._send(
+                200,
+                adm.list_station_batches(conn, station_batches_match.group(1)),
+            )
+            return True
+
+        # 参观团：整团预约、取消、只查本团
+        if path == "/api/admission/bookings" and method == "POST":
+            token_row = authenticate(conn, self, "group")
+            self._send(
+                201,
+                adm.create_booking(
+                    conn, token_row["group_id"], self._read_json()
+                ),
+            )
+            return True
+
+        if path == "/api/admission/me/bookings" and method == "GET":
+            token_row = authenticate(conn, self, "group")
+            self._send(
+                200,
+                adm.list_group_bookings(conn, token_row["group_id"]),
+            )
+            return True
+
+        cancel_match = re.fullmatch(
+            r"/api/admission/me/bookings/([^/]+)/cancel", path
+        )
+        if cancel_match and method == "POST":
+            token_row = authenticate(conn, self, "group")
+            self._read_json()
+            self._send(
+                200,
+                adm.cancel_booking(
+                    conn, token_row["group_id"], cancel_match.group(1)
+                ),
+            )
+            return True
+
+        # 入场台：补传流水（允许重复、乱序）
+        if path == "/api/stations/me/events" and method == "POST":
+            token_row = authenticate(conn, self, "venue")
+            station_id = adm.station_id_from_token(conn, token_row)
+            self._send(
+                200,
+                adm.submit_station_event(
+                    conn, station_id, self._read_json()
+                ),
+            )
+            return True
+
+        return False
 
 
 def create_server(

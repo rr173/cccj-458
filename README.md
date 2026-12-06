@@ -1,6 +1,6 @@
 # 青少年工艺联展图录刊发后端
 
-用 Python 标准库 + SQLite 实现的 HTTP 服务，支持按参观团分批刊发/更新图录、作者署名授权、团间知识隔离、匿名性检查、请求幂等、下架后事实保留、重启续办以及并发操作的完整顺序；并支持实体作品巡展物流：场馆办理身份、纸单交接乱序补报、保管路径推理、争议裁决与外运放行凭据管理。
+用 Python 标准库 + SQLite 实现的 HTTP 服务，支持按参观团分批刊发/更新图录、作者署名授权、团间知识隔离、匿名性检查、请求幂等、下架后事实保留、重启续办以及并发操作的完整顺序；并支持实体作品巡展物流：场馆办理身份、纸单交接乱序补报、保管路径推理、争议裁决与外运放行凭据管理；还支持联展按场次入场：线上整团预约、入场台分批授权、断网散客放行与恢复联网后的乱序流水补传裁决。
 
 ## 1. 快速启动
 
@@ -66,6 +66,13 @@ cd /workspace
 ```
 
 该脚本演示：场馆登记与办理令牌、接收方先收录/发出方后补报、同编号原样补报返回原凭据与改内容重报拒绝、迟到合格单据触发路径变化与争议、一张待用外运放行凭据为何立即失效且裁决恢复原路径后也不复活、争议裁决与未选中分支保留、凭据只准保管场馆核销一次、场馆视角隔离、两种并发串行顺序以及重启续办。
+
+入场域乱序补传演示（先收到交回单释放名额、名额被参观团预约，再补齐较早入场明细）：
+
+```bash
+./examples/admission_demo.sh
+# 或：python3 -I examples/admission_demo.py
+```
 
 自动化测试：
 
@@ -319,16 +326,112 @@ possible_author_count(w) >= 2
 - 所有补报、裁决、签发与核销都在 SQLite `BEGIN IMMEDIATE` 写事务中执行，写锁把并发事务排成一个完整先后顺序；每个写操作在全局 `events.seq` 中留痕，可经 `GET /api/admin/events` 审计。
 - 全部状态落在 SQLite；重启后上报凭据、配对结果、裁决、保管路径、凭据状态与事件顺序继续有效。旧版本数据库首次启动时自动迁移：`tokens` 表加入 `venue` 角色与 `venue_id` 列，既有令牌不受影响。
 
-## 8. 文件结构
+## 8. 联展入场：线上整团预约与断网散客放行
+
+联展按场次接待参观团，同时给现场散客留名额。入口断网时入场台仍能放行散客，线上也继续接受预约。入场域复用本服务的令牌、事件顺序与 SQLite 写事务，新增独立模块 `admission_service.py` 和离线工具 `station_console.py`。
+
+### 8.1 容量与名额占用规则
+
+- 馆员开设场次并设定总人数上限 `capacity`，再把其中一部分**分批授权**给指定入场台。一批授权从签发起即占用名额，覆盖「已接待散客」与「仍能放行的人数」两部分。
+- 不变量（在 `BEGIN IMMEDIATE` 写锁内重算，预约/授权/补传并发也不会超发）：
+
+  ```text
+  线上已确认预约人数 + Σ 各批仍占用名额 <= 场次上限
+  批次仍占用名额 = 授权名额 − 该批累计交回名额
+  对每批：已入场人数 + 累计交回名额 <= 授权名额
+  ```
+
+- 交回只能释放**未用名额**，已经用来放人的名额不能再交回。
+- 参观团用已有 group 身份按人数预约，一笔预约整团确认、可取消（取消立即释放），团员只能查办本团预约。
+- 入场台由馆员登记办理身份（独立于物流场馆的 `venue` 令牌，身份映射在 `adm_station_tokens`），只能取得和上报发给**本站本台**的授权。
+
+### 8.2 断网本地办理（持久工作区）
+
+每台以一个持久本地工作区（独立 SQLite 目录）办理，完全不依赖网络：
+
+```bash
+# 初始化并绑定本台
+python3 -I station_console.py --workspace ./ws-east init \
+    --station-id st-east --station-name 东门入场台
+
+# 馆员授权接口返回带 HMAC 签名的授权包，离线台校验后加载；
+# 加载同一批授权两次不增加余额（原样幂等）
+python3 -I station_console.py --workspace ./ws-east load-batch --auth-file b1.json
+
+# 登记一次散客入场（批次内流水号自动递增、唯一）
+python3 -I station_console.py --workspace ./ws-east admit --batch b1 --people 4
+
+# 交回任意未用余量，本地立即扣减放行资格；交回单含办理至该笔的
+# 已接待人数 admitted_to_this_point 与累计交回 cumulative_returned
+python3 -I station_console.py --workspace ./ws-east return --batch b1 --amount 2
+
+# 结班：交回全部未用余量并封批，结班单附该批完整流水号清单
+python3 -I station_console.py --workspace ./ws-east close --batch b1
+
+python3 -I station_console.py --workspace ./ws-east status
+python3 -I station_console.py --workspace ./ws-east pending
+
+# 也可启动断网本地 HTTP 入口（/local/admit、/local/return、/local/close、
+# /local/status、/local/pending）
+python3 -I station_console.py --workspace ./ws-east serve-local --port 8091
+```
+
+### 8.3 恢复联网后的乱序补传裁决
+
+```bash
+# 把工作区全部未同步流水补传到中心服务，允许重复或乱序
+python3 -I station_console.py --workspace ./ws-east sync \
+    --server http://127.0.0.1:8080 --token <本台令牌>
+```
+
+裁决规则（全部在服务端写事务内完成，原始流水永久保留）：
+
+- **可信入场台补交一笔交回单时，先按该单确认的累计交回数释放名额**，即使更早的入场明细还没传齐；释放出的名额立即可被线上预约占用。
+- 交回单允许乱序；累计交回以收到过的最大快照为准。旧单迟到原样重放（带 `idempotent_replay`），**不会再次释放，也不会把已交回额度加回**。
+- 同号原样补传幂等；**同号不同内容**返回 `409 EVENT_SEQ_REUSED`，原记录保留。
+- **超量**（已入场 + 累计交回 > 授权名额）返回 `409 BATCH_QUOTA_EXCEEDED`；交回快照回退、交回单确认人数少于已收录入场明细等**与已收单据无法同时成立**的记录一律拒绝，原有有效记录照常保留。
+- 结班单要求 `已接待 + 累计交回 = 授权名额`，并携带 `all_serials` 完整流水号清单。结班后该批不能再放人、不能再补交回，但清单内尚缺的较早**入场明细仍可照实补齐**；馆员据清单确认流水是否收齐（见总览 `closed_batches_missing_serials`）。
+
+### 8.4 HTTP 接口
+
+| 角色 | 方法与路径 | 作用 |
+|---|---|---|
+| 馆员 | `POST /api/admin/admission/sessions` | 开设场次（`session_id`、`name`、`capacity`） |
+| 馆员 | `GET /api/admin/admission/sessions` / `.../{session_id}` | 场次列表 / 单场总览 |
+| 馆员 | `POST /api/admin/admission/stations` | 登记入场台，一次性返回办理令牌 |
+| 馆员 | `POST /api/admin/admission/batches` | 分批授权（`session_id`、`station_id`、`quota`，可选 `batch_id`），返回带签名授权包 |
+| 馆员/入场台 | `GET /api/admin/admission/stations/{station_id}/batches` | 本站批次（入场台只能读本站，含签名授权包与服务端状态） |
+| 参观团 | `POST /api/admission/bookings` | 整团预约（`session_id`、`party_size`，可选 `request_id` 幂等） |
+| 参观团 | `GET /api/admission/me/bookings` | 只查本团预约 |
+| 参观团 | `POST /api/admission/me/bookings/{booking_id}/cancel` | 取消预约（重复取消幂等） |
+| 入场台 | `POST /api/stations/me/events` | 补传一笔流水（`admission` 或 `return`，结班单带 `is_final` 与 `all_serials`） |
+
+场次总览 `GET /api/admin/admission/sessions/{session_id}` 返回：可预约人数 `available_for_booking`、线上预约人数 `online_booked`、授权总量 `authorized_total`、各批仍占用 `batch_still_held`、已上报入场人数 `reported_admitted`，以及每个批次的状态、已收/缺失流水号和 `closed_batches_missing_serials`（已结班但尚缺流水的批次）。
+
+### 8.5 一键复跑
+
+```bash
+./examples/admission_demo.sh
+# 或：python3 -I examples/admission_demo.py
+```
+
+脚本在临时目录启动全新服务并建立离线工作区，按顺序走通：馆员开场次/授权 → 断网本地放行散客、交回、结班 → **先只补交回单、释放名额立即被参观团预约** → 再补齐较早入场明细与结班单（缺流水提示从有到无）→ 旧单迟到幂等、同号改内容/超量/互斥记录被拒且原记录保留 → 服务与工作区重启续办 → 并发预约不超发。
+
+## 9. 文件结构
 
 ```text
 catalog_service.py            # HTTP 服务、SQLite schema、图录推理与物流保管推理、幂等和并发逻辑
+admission_service.py          # 入场域：场次容量、整团预约、分批授权、断网流水乱序补传裁决
+station_console.py            # 入场台离线办理工具（持久工作区、本地 HTTP 入口、恢复联网补传）
 examples/demo.py              # 图录端到端复跑示例（自动启停服务、重启和并发）
 examples/demo.sh             # demo.py 的 shell 入口
 examples/logistics_demo.py    # 巡展物流乱序补报、争议裁决与凭据失效端到端示例
 examples/logistics_demo.sh    # logistics_demo.py 的 shell 入口
+examples/admission_demo.py    # 入场域端到端示例：先收交回单释放名额→被预约→再补齐入场明细
+examples/admission_demo.sh    # admission_demo.py 的 shell 入口
 tests/test_catalog.py         # 图录算法、HTTP、幂等、边界、并发和重启测试
 tests/test_logistics.py       # 物流保管推理、配对状态、争议裁决、凭据生命周期、迁移和并发测试
+tests/test_admission.py       # 入场容量、预约、授权占用、乱序补传裁决、离线工作区和并发测试
 README.md                     # 本文档
 ```
 
