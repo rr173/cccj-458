@@ -1,6 +1,6 @@
 # 青少年工艺联展图录刊发后端
 
-用 Python 标准库 + SQLite 实现的 HTTP 服务，支持按参观团分批刊发/更新图录、作者署名授权、团间知识隔离、匿名性检查、请求幂等、下架后事实保留、重启续办以及并发操作的完整顺序；并支持实体作品巡展物流：场馆办理身份、纸单交接乱序补报、保管路径推理、争议裁决与外运放行凭据管理；还支持联展按场次入场：线上整团预约、入场台分批授权、断网散客放行与恢复联网后的乱序流水补传裁决。
+用 Python 标准库 + SQLite 实现的 HTTP 服务，支持按参观团分批刊发/更新图录、作者署名授权、团间知识隔离、匿名性检查、请求幂等、下架后事实保留、重启续办以及并发操作的完整顺序；并支持实体作品巡展物流：场馆办理身份、纸单交接乱序补报、保管路径推理、争议裁决与外运放行凭据管理；还支持联展按场次入场：线上整团预约、入场台分批授权、断网散客放行与恢复联网后的乱序流水补传裁决；巡展撤场时另设**受潮隔离域**：确定受潮/衬垫转用（时间范围不确定且可订正收窄）/干燥完成三类记录、保守的“存在一种可行时刻安排即隔离”判定、可核查的受潮链举证，以及隔离与外运放行凭据的即时联动。
 
 ## 1. 快速启动
 
@@ -66,6 +66,15 @@ cd /workspace
 ```
 
 该脚本演示：场馆登记与办理令牌、接收方先收录/发出方后补报、同编号原样补报返回原凭据与改内容重报拒绝、迟到合格单据触发路径变化与争议、一张待用外运放行凭据为何立即失效且裁决恢复原路径后也不复活、争议裁决与未选中分支保留、凭据只准保管场馆核销一次、场馆视角隔离、两种并发串行顺序以及重启续办。
+
+巡展撤场受潮隔离演示（一条时间不确定的两跳衬垫链如何阻止外运，订正收窄后如何重新放行）：
+
+```bash
+./examples/moisture_demo.sh
+# 或：python3 -I examples/moisture_demo.py
+```
+
+该脚本在临时目录启动全新服务，用真实 UTC 分钟时间轴走通：三件已登记巡展作品先拿到待用放行凭据 → 录入确定受潮时刻 → 录入两条时间范围不确定的衬垫转用（同一块衬垫在作品间重复使用）→ 保守判定给出两跳受潮链并隔离三件作品、两张待用凭据立即以 `MOISTURE_QUARANTINE` 失效 → 隔离作品不能新领/核销凭据、保管归属不变、场馆仍可查办本站凭据 → 编号原样重放与同号改内容拒绝 → 用新证据把第一跳范围收窄到受潮确认之前（原始范围与订正历史均保留），链不成立、作品解除隔离 → 补录干燥完成记录解除起因作品 → 按现有规则重新签发并核销全部凭据、旧失效凭据不复活 → 重启后记录、订正历史与结论全部续办。脚本包含 50 项断言。
 
 入场域乱序补传演示（先收到交回单释放名额、名额被参观团预约，再补齐较早入场明细）：
 
@@ -417,20 +426,118 @@ python3 -I station_console.py --workspace ./ws-east sync \
 
 脚本在临时目录启动全新服务并建立离线工作区，按顺序走通：馆员开场次/授权 → 断网本地放行散客、交回、结班 → **先只补交回单、释放名额立即被参观团预约** → 再补齐较早入场明细与结班单（缺流水提示从有到无）→ 旧单迟到幂等、同号改内容/超量/互斥记录被拒且原记录保留 → 服务与工作区重启续办 → 并发预约不超发。
 
-## 9. 文件结构
+## 9. 巡展撤场受潮隔离：不确定转用链、保守判定与外运资格联动
+
+撤场发现作品受潮，而搬运衬垫曾在不同作品间重复使用。后端沿用第 7 节已登记的巡展作品、场馆令牌、事件顺序、SQLite 写事务与外运放行凭据流程，新增独立模块 `moisture_service.py` 和一组**仅馆员**可写/可查的接口；受潮记录与受潮链不对场馆、参观团、作者令牌开放，场馆仍通过第 7.4 节接口查办本站放行凭据。
+
+### 9.1 三类现场记录与编号规则
+
+时间一律为 **UTC 整数分钟**（JSON 整数；拒绝浮点、字符串和布尔）。
+
+| 记录 | 关键字段 | 时间含义 |
+|---|---|---|
+| 确定受潮 `confirmed_damp` | `record_id`、`work_id`、`minute`、`note?` | 作品在该精确分钟被确认受潮 |
+| 衬垫转用 `padding_transfer` | `transfer_id`、`source_work_id`、`target_work_id`、`range_start`、`range_end`、`note?` | 一条记录只描述一次转用；真实分钟在首尾均包含的整数区间内，单分钟区间即精确时刻；源/目标必须是不同的已登记巡展作品 |
+| 干燥完成 `dry_completion` | `record_id`、`work_id`、`minute`、`note?` | 作品在该精确分钟完成检查与干燥处理 |
+| 范围订正 `padding_transfer_correction` | `correction_id`、路径中的 `transfer_id`、`range_start`、`range_end`、`reason` | 用新证据把**当前有效范围**收窄为其子区间；每条订正有独立唯一编号 |
+
+- 每条录入/订正的编号由馆员提供，对规范化内容计算 SHA-256 并落库；**同编号原样重送返回首次结果**（HTTP 状态码与响应体都保存，带 `X-Idempotent-Replay: true`），**同编号搭配不同内容返回 `409 MOISTURE_RECORD_ID_REUSED`**。
+- 记录可以晚到（按事件分钟参与推理，与录入先后无关）；订正只改变该转用的当前有效范围，`padding_transfers` 上永久保留 `original_start/original_end`，订正表保留每次 `previous_*` 与 `new_*`，原始范围和历次订正均可经记录接口与转用详情核查。
+
+### 9.2 馆方保守判定的精确语义
+
+对一组记录，先为每条转用记录在其**当前有效区间**内选择一个具体分钟，得到一种完整的时刻安排；逐分钟按固定顺序推进：
 
 ```text
-catalog_service.py            # HTTP 服务、SQLite schema、图录推理与物流保管推理、幂等和并发逻辑
+每分钟 t：
+  1. 干燥完成记录（minute = t）：相关作品解除“当时已存在”的受潮（状态置干）；
+  2. 确定受潮记录（minute = t）：相关作品在本分钟转为受潮；
+  3. 转用事件（被安排在 t 的转用记录）：
+     取干燥/确认之后、转用之前的受潮快照；
+     若源作品在快照中受潮，则目标作品在本分钟末受潮。
+```
+
+- 同一分钟内通过衬垫**新受潮**的作品，最早下一分钟才能再向外传播：同分钟的多条转用使用同一快照，转用链不做分钟内级联。
+- 同一分钟内，干燥（步骤 1）先于确定受潮（步骤 2）与转用（步骤 3）：刚完成干燥的作品可在同分钟被新的受潮确认或转用再次弄湿；干燥也不会清除同分钟稍后由转用到达的受潮。
+- 作品被干燥后可以再次受潮；源作品之后被干燥，不会回溯清除此前已经传给别件的受潮——每件作品的状态沿时间线独立演化。
+- **隔离判据（存在性，保守）**：对每件巡展作品 `w`，只要存在**至少一种**与全部现有记录（所有区间、精确时刻）相符的转用时刻安排，使 `w` 在所有事件结束后仍受潮，`w` 就进入隔离。不同作品的隔离链可以取自不同的可行安排。
+
+实现上把候选受潮链写成「一条起因确定受潮记录 + 若干条互不重复的转用记录」，用整数区间集合增量传播链上事件可能采用的分钟，并按源作品的干燥分钟切分区间像元（精确表达干燥窗口与同分钟顺序）；找到可行链后逆推出一组具体采用时刻，再用与服务端同一份逐分钟语义的模拟器（`moisture_service.simulate_assignment`）复核整条安排。该算法已用数百组随机小实例与「枚举全部区间赋值」的暴力结果逐件比对一致（见 `tests/test_moisture.py`）。
+
+### 9.3 受潮链举证
+
+馆员查询隔离状态时，每个隔离作品都带一条可成立的 `chain`：
+
+```json
+{
+  "work_id": "w-fan",
+  "quarantined": true,
+  "origin": {"record_id": "MD-001", "work_id": "w-painting", "minute": 29942460},
+  "transfers": [
+    {"transfer_id": "MT-001", "source_work_id": "w-painting", "target_work_id": "w-scroll",
+     "registered_range": [29942400, 29942490], "effective_range": [29942400, 29942459],
+     "adopted_minute": 29942460, "correction_id": "MC-001"},
+    {"transfer_id": "MT-002", "source_work_id": "w-scroll", "target_work_id": "w-fan",
+     "effective_range": [29942460, 29942520], "adopted_minute": 29942461}
+  ],
+  "adopted_assignment": {"MT-001": 29942460, "MT-002": 29942461},
+  "simulator_verified": true
+}
+```
+
+链上每个 `adopted_minute` 都落在该记录的有效区间内，并满足逐分钟先后约束（起因确认与第一跳可同分钟；相邻两跳若都来自转用则时刻严格递增；链上各源作品在“上一事件到达之后、本跳之前”没有会清除该受潮的干燥记录；末件之后若有更晚干燥则该链不成立，搜索会改走其他链）。
+
+### 9.4 与外运放行凭据的联动
+
+- 每次录入或订正都在 `BEGIN IMMEDIATE` 写事务内重算全量隔离：与事务前快照比较，凡**新进入隔离**的作品，其所有 `active` 放行凭据立即置为 `voided`，`void_reason = MOISTURE_QUARANTINE`，并写 `release_permit_voided` 事件；提交响应的 `voided_permit_ids` 明确告知。
+- 隔离中的作品**不能新领**外运放行凭据：`POST /api/admin/tour-works/{work_id}/release-permits` 返回 `409 WORK_MOISTURE_QUARANTINED`（响应详情带受潮链，该接口为馆员专用）。
+- 隔离中的作品**不能核销**凭据：场馆核销接口在同一串行点上重算隔离并返回 `409 WORK_MOISTURE_QUARANTINED`；为避免向场馆泄露受潮记录与链，场馆侧错误详情只含凭据/作品编号与失效原因。
+- 隔离解除（订正使链不再成立、或补录干燥使起因被清除）后，**旧失效凭据不复活**；馆员按第 7.2 节现有规则重新申领（同一作品仍至多一张待用），由保管场馆核销一次；已核销事实与历史失效凭据照常查验。
+- **隔离不改变保管归属**：`venues/me/custody` 与第 7 节保管路径推理完全不受受潮域影响；场馆令牌仍只能看本站单据、本站保管作品和本馆凭据。
+- 受潮录入/订正与签发/核销竞争时，所有写操作仍由 SQLite 写锁排成完整先后顺序，每个结果都对应一个全局 `events.seq` 顺序；全部状态落 SQLite，重启后记录、订正历史、隔离结论、凭据状态与幂等结果继续有效。
+
+### 9.5 HTTP 接口（均需 librarian 令牌）
+
+| 方法与路径 | 作用 |
+|---|---|
+| `POST /api/admin/moisture/damp-records` | 录入确定受潮记录（`record_id`、`work_id`、`minute`、`note?`），返回首结果与当前隔离快照、本次新失效凭据 |
+| `POST /api/admin/moisture/dry-records` | 录入检查/干燥完成记录（`record_id`、`work_id`、`minute`、`note?`） |
+| `POST /api/admin/moisture/transfers` | 录入衬垫转用（`transfer_id`、`source_work_id`、`target_work_id`、`range_start`、`range_end`、`note?`） |
+| `POST /api/admin/moisture/transfers/{transfer_id}/corrections` | 用 `correction_id` 提交范围收窄订正（`range_start`、`range_end`、`reason`） |
+| `GET /api/admin/moisture/quarantine` | 全部巡展作品的隔离状态；隔离作品带可行受潮链 |
+| `GET /api/admin/moisture/works/{work_id}/quarantine` | 单件作品隔离状态与链（作品须已登记巡展） |
+| `GET /api/admin/moisture/records` | 三类记录全量列表；转用含原始范围、当前范围与全部订正 |
+| `GET /api/admin/moisture/transfers/{transfer_id}` | 单条转用详情（含订正历史）及源/目标作品当前隔离状态 |
+
+此外，第 7.3 节的 `GET /api/admin/tour-works` 列表每项新增 `moisture_quarantined` 布尔字段，`GET /api/admin/tour-works/{work_id}` 详情新增 `moisture_quarantine: {quarantined, chain}`，馆员在既有巡展视图里即可看到隔离状态与举证链。场馆接口与第 7.4 节保持不变。
+
+### 9.6 复跑与测试
+
+```bash
+./examples/moisture_demo.sh
+python3 -I -m unittest discover -s tests -p 'test_moisture.py' -v
+```
+
+`tests/test_moisture.py` 覆盖：同分钟顺序与不级联、干燥窗口与同分钟先后、干燥后再受潮与影响独立性、不确定区间的存在性判定与订正收窄、编号幂等/改内容拒绝/输入校验、与凭据签发/核销的联动和保管归属不变、HTTP 角色边界、受潮写入与签发/核销的并发完整顺序、重启续办，以及随机小实例对暴力枚举的一致性。
+
+## 10. 文件结构
+
+```text
+catalog_service.py            # HTTP 服务、SQLite schema、图录推理与物流保管推理、受潮表与凭据隔离联动、幂等和并发逻辑
+moisture_service.py           # 受潮隔离域：三类记录与编号幂等、不确定转用时刻的保守存在性推理、受潮链举证与逐分钟模拟器
 admission_service.py          # 入场域：场次容量、整团预约、分批授权、断网流水乱序补传裁决
 station_console.py            # 入场台离线办理工具（持久工作区、本地 HTTP 入口、恢复联网补传）
 examples/demo.py              # 图录端到端复跑示例（自动启停服务、重启和并发）
 examples/demo.sh             # demo.py 的 shell 入口
 examples/logistics_demo.py    # 巡展物流乱序补报、争议裁决与凭据失效端到端示例
 examples/logistics_demo.sh    # logistics_demo.py 的 shell 入口
+examples/moisture_demo.py     # 撤场受潮隔离端到端示例：不确定转用链阻止外运、订正收窄后重新放行
+examples/moisture_demo.sh     # moisture_demo.py 的 shell 入口
 examples/admission_demo.py    # 入场域端到端示例：先收交回单释放名额→被预约→再补齐入场明细
 examples/admission_demo.sh    # admission_demo.py 的 shell 入口
 tests/test_catalog.py         # 图录算法、HTTP、幂等、边界、并发和重启测试
 tests/test_logistics.py       # 物流保管推理、配对状态、争议裁决、凭据生命周期、迁移和并发测试
+tests/test_moisture.py        # 受潮保守判定、受潮链、订正历史、幂等、凭据联动、权限、并发与重启测试
 tests/test_admission.py       # 入场容量、预约、授权占用、乱序补传裁决、离线工作区和并发测试
 README.md                     # 本文档
 ```

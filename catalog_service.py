@@ -257,6 +257,90 @@ CREATE INDEX IF NOT EXISTS idx_permits_work ON release_permits(work_id, status);
 CREATE INDEX IF NOT EXISTS idx_permits_venue ON release_permits(custodian_venue_id);
 
 -- ---------------------------------------------------------------------------
+-- 受潮隔离：确定受潮记录、衬垫转用记录（含时间范围订正历史）、检查干燥记录
+-- 领域推理见 moisture_service.py；所有时间均为 UTC 整数分钟。
+-- ---------------------------------------------------------------------------
+
+-- 确定受潮事实：作品在某个精确分钟被确认受潮。
+CREATE TABLE IF NOT EXISTS moisture_damp_records (
+    record_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL REFERENCES tour_works(work_id),
+    minute INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    payload_hash TEXT NOT NULL,
+    http_status INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    order_seq INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_moisture_damp_work
+    ON moisture_damp_records(work_id, minute);
+
+-- 衬垫转用记录：一条记录只描述一次转用；时间为首尾均包含的分钟范围。
+-- original_* 永久保留首次登记范围；current_* 为最新订正后的有效范围。
+CREATE TABLE IF NOT EXISTS padding_transfers (
+    transfer_id TEXT PRIMARY KEY,
+    source_work_id TEXT NOT NULL REFERENCES tour_works(work_id),
+    target_work_id TEXT NOT NULL REFERENCES tour_works(work_id),
+    range_start INTEGER NOT NULL,
+    range_end INTEGER NOT NULL,
+    original_start INTEGER NOT NULL,
+    original_end INTEGER NOT NULL,
+    current_start INTEGER NOT NULL,
+    current_end INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    payload_hash TEXT NOT NULL,
+    http_status INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    order_seq INTEGER NOT NULL,
+    CHECK (range_start <= range_end),
+    CHECK (current_start <= current_end)
+);
+
+CREATE INDEX IF NOT EXISTS idx_padding_transfers_source
+    ON padding_transfers(source_work_id);
+CREATE INDEX IF NOT EXISTS idx_padding_transfers_target
+    ON padding_transfers(target_work_id);
+
+-- 转用范围订正：每条订正有独立唯一编号，只能把当前范围收窄；全部版本可核查。
+CREATE TABLE IF NOT EXISTS padding_transfer_corrections (
+    correction_id TEXT PRIMARY KEY,
+    transfer_id TEXT NOT NULL REFERENCES padding_transfers(transfer_id),
+    new_start INTEGER NOT NULL,
+    new_end INTEGER NOT NULL,
+    previous_start INTEGER NOT NULL,
+    previous_end INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    http_status INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    order_seq INTEGER NOT NULL,
+    CHECK (new_start <= new_end)
+);
+
+CREATE INDEX IF NOT EXISTS idx_padding_corrections_transfer
+    ON padding_transfer_corrections(transfer_id, order_seq);
+
+-- 检查与干燥处理完成事实：作品在某个精确分钟完成干燥，解除当时已存在的受潮。
+CREATE TABLE IF NOT EXISTS moisture_dry_records (
+    record_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL REFERENCES tour_works(work_id),
+    minute INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    payload_hash TEXT NOT NULL,
+    http_status INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    order_seq INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_moisture_dry_work
+    ON moisture_dry_records(work_id, minute);
+
+-- ---------------------------------------------------------------------------
 -- 入场域：场次、参观团整团预约、入场台分批授权与断网流水补传
 -- （表结构与领域逻辑见 admission_service.py）
 -- ---------------------------------------------------------------------------
@@ -2724,6 +2808,9 @@ def work_logistics_detail(conn: sqlite3.Connection, work_id: str) -> dict:
         "SELECT * FROM release_permits WHERE work_id = ? ORDER BY issued_seq",
         (work_id,),
     ).fetchall()
+    import moisture_service as moisture
+
+    quarantine = moisture.evaluate_quarantine(conn)
     return {
         **{key: logistics[key] for key in (
             "work_id",
@@ -2743,6 +2830,10 @@ def work_logistics_detail(conn: sqlite3.Connection, work_id: str) -> dict:
         "handoffs": matches_payload,
         "reports": report_payload,
         "release_permits": [_permit_dict(row) for row in permits],
+        "moisture_quarantine": {
+            "quarantined": bool(quarantine["quarantined"].get(work_id)),
+            "chain": quarantine["chains"].get(work_id),
+        },
     }
 
 
@@ -2750,6 +2841,9 @@ def list_tour_works(conn: sqlite3.Connection) -> dict:
     rows = conn.execute(
         "SELECT work_id FROM tour_works ORDER BY registered_at, work_id"
     ).fetchall()
+    import moisture_service as moisture
+
+    quarantine = moisture.evaluate_quarantine(conn)
     works = []
     for row in rows:
         logistics = compute_work_logistics(conn, row["work_id"])
@@ -2765,6 +2859,9 @@ def list_tour_works(conn: sqlite3.Connection) -> dict:
                 "last_undisputed_custodian_venue_id":
                     logistics["last_undisputed_custodian_venue_id"],
                 "dispute_count": len(logistics["disputes"]),
+                "moisture_quarantined": bool(
+                    quarantine["quarantined"].get(logistics["work_id"])
+                ),
             }
         )
     return {"works": works}
@@ -2896,6 +2993,21 @@ def issue_release_permit(conn: sqlite3.Connection, work_id: str) -> dict:
                     "disputes": logistics["disputes"],
                 },
             )
+        # 受潮隔离中的作品不能新领外运放行凭据；隔离不改变保管归属。
+        import moisture_service as moisture
+
+        quarantine = moisture.evaluate_quarantine(conn)
+        chain = quarantine["chains"].get(work_id)
+        if quarantine["quarantined"].get(work_id):
+            raise ApiError(
+                409,
+                "WORK_MOISTURE_QUARANTINED",
+                "作品处于受潮隔离中，不能签发外运放行凭据；解除隔离后可重新申领",
+                {
+                    "work_id": work_id,
+                    "quarantine_chain": chain,
+                },
+            )
         active = conn.execute(
             "SELECT permit_id FROM release_permits WHERE work_id = ? AND status = 'active'",
             (work_id,),
@@ -2961,6 +3073,25 @@ def redeem_release_permit(
             raise ConflictError(
                 "该凭据已核销，不能重复核销",
                 {"permit_id": permit_id, "redeemed_at": row["redeemed_at"]},
+            )
+        # 隔离中的作品不能核销放行凭据。正常情况下作品进入隔离时，其待用凭据
+        # 已在同一写事务中被置为 voided(MOISTURE_QUARANTINE)；这里再做一次
+        # 串行点上的权威判定，覆盖签发/核销与受潮录入的任意竞争顺序。
+        # 注意：核销接口是场馆身份，受潮链与记录原因仅供馆员查看，
+        # 因此这里只返回判定码，不携带链详情。
+        import moisture_service as moisture
+
+        quarantine = moisture.evaluate_quarantine(conn)
+        if quarantine["quarantined"].get(row["work_id"]):
+            raise ApiError(
+                409,
+                "WORK_MOISTURE_QUARANTINED",
+                "作品处于受潮隔离中，不能核销外运放行凭据",
+                {
+                    "permit_id": permit_id,
+                    "work_id": row["work_id"],
+                    "void_reason": "MOISTURE_QUARANTINE",
+                },
             )
         if row["status"] == "voided":
             raise ConflictError(
@@ -3507,10 +3638,95 @@ class CatalogHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if self._route_moisture(conn, method, path):
+            return
+
         if self._route_admission(conn, method, path):
             return
 
         raise NotFoundError(f"未知接口: {method} {path}")
+
+    def _route_moisture(
+        self, conn: sqlite3.Connection, method: str, path: str
+    ) -> bool:
+        """受潮隔离域路由（仅馆员）。领域逻辑见 moisture_service.py。"""
+        import moisture_service as moisture
+
+        # 三类事实录入。
+        if path == "/api/admin/moisture/damp-records" and method == "POST":
+            authenticate(conn, self, "librarian")
+            status, response, headers = moisture.record_damp(
+                conn, self._read_json()
+            )
+            self._send(status, response, headers)
+            return True
+
+        if path == "/api/admin/moisture/dry-records" and method == "POST":
+            authenticate(conn, self, "librarian")
+            status, response, headers = moisture.record_dry(
+                conn, self._read_json()
+            )
+            self._send(status, response, headers)
+            return True
+
+        if path == "/api/admin/moisture/transfers" and method == "POST":
+            authenticate(conn, self, "librarian")
+            status, response, headers = moisture.record_transfer(
+                conn, self._read_json()
+            )
+            self._send(status, response, headers)
+            return True
+
+        correction_match = re.fullmatch(
+            r"/api/admin/moisture/transfers/([^/]+)/corrections", path
+        )
+        if correction_match and method == "POST":
+            authenticate(conn, self, "librarian")
+            status, response, headers = moisture.correct_transfer_range(
+                conn, correction_match.group(1), self._read_json()
+            )
+            self._send(status, response, headers)
+            return True
+
+        # 查询：隔离总览（含每条隔离作品的可行受潮链）。
+        if path == "/api/admin/moisture/quarantine" and method == "GET":
+            authenticate(conn, self, "librarian")
+            self._send(200, moisture.quarantine_overview(conn))
+            return True
+
+        # 全部原始记录与订正历史（原来和订正后的范围均可核查）。
+        if path == "/api/admin/moisture/records" and method == "GET":
+            authenticate(conn, self, "librarian")
+            self._send(200, moisture.list_moisture_records(conn))
+            return True
+
+        transfer_detail_match = re.fullmatch(
+            r"/api/admin/moisture/transfers/([^/]+)", path
+        )
+        if transfer_detail_match and method == "GET":
+            authenticate(conn, self, "librarian")
+            self._send(
+                200,
+                moisture.get_transfer_detail(
+                    conn, transfer_detail_match.group(1)
+                ),
+            )
+            return True
+
+        work_quarantine_match = re.fullmatch(
+            r"/api/admin/moisture/works/([^/]+)/quarantine", path
+        )
+        if work_quarantine_match and method == "GET":
+            authenticate(conn, self, "librarian")
+            self._send(
+                200,
+                moisture.work_quarantine_status(
+                    conn, work_quarantine_match.group(1)
+                ),
+            )
+            return True
+
+        return False
 
     def _route_admission(self, conn, method: str, path: str) -> bool:
         """入场域路由。懒加载 admission_service，避免模块循环导入。"""
