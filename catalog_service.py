@@ -102,9 +102,10 @@ CREATE TABLE IF NOT EXISTS author_group_grants (
 
 CREATE TABLE IF NOT EXISTS tokens (
     token TEXT PRIMARY KEY,
-    role TEXT NOT NULL CHECK (role IN ('librarian', 'author', 'group')),
+    role TEXT NOT NULL CHECK (role IN ('librarian', 'author', 'group', 'venue')),
     author_id TEXT REFERENCES authors(author_id),
     group_id TEXT REFERENCES groups(group_id),
+    venue_id TEXT REFERENCES venues(venue_id),
     label TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
@@ -166,6 +167,81 @@ CREATE TABLE IF NOT EXISTS publication_requests (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- 巡展物流：场馆、作品登记、纸单交接上报、争议裁决、外运放行凭据
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS venues (
+    venue_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+-- 参加巡展的作品登记：物流编号、起始场馆、起始入库单号。
+CREATE TABLE IF NOT EXISTS tour_works (
+    work_id TEXT PRIMARY KEY REFERENCES works(work_id),
+    logistics_number TEXT NOT NULL UNIQUE,
+    start_venue_id TEXT NOT NULL REFERENCES venues(venue_id),
+    intake_number TEXT NOT NULL,
+    registered_at TEXT NOT NULL,
+    order_seq INTEGER NOT NULL
+);
+
+-- 各场馆对纸单交接的原始上报。交接以 (发出场馆, 纸单号) 共同识别；
+-- 同一场馆就同一编号原样补报返回原凭据，改内容重报被唯一约束下的哈希比对拒绝。
+CREATE TABLE IF NOT EXISTS handoff_reports (
+    report_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL REFERENCES tour_works(work_id),
+    reporter_venue_id TEXT NOT NULL REFERENCES venues(venue_id),
+    sender_venue_id TEXT NOT NULL REFERENCES venues(venue_id),
+    paper_number TEXT NOT NULL,
+    destination_venue_id TEXT NOT NULL REFERENCES venues(venue_id),
+    predecessor_ref TEXT,
+    report_kind TEXT NOT NULL CHECK (report_kind IN ('sender', 'receiver')),
+    payload_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    order_seq INTEGER NOT NULL,
+    UNIQUE (reporter_venue_id, sender_venue_id, paper_number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_handoff_work ON handoff_reports(work_id);
+CREATE INDEX IF NOT EXISTS idx_handoff_work_paper
+    ON handoff_reports(work_id, paper_number);
+CREATE INDEX IF NOT EXISTS idx_handoff_reporter ON handoff_reports(reporter_venue_id);
+
+-- 争议裁决：在某个前序节点下只承认选中的纸单去向。
+CREATE TABLE IF NOT EXISTS handoff_adjudications (
+    adjudication_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL REFERENCES tour_works(work_id),
+    node_ref TEXT NOT NULL,
+    chosen_paper_number TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    order_seq INTEGER NOT NULL,
+    UNIQUE (work_id, node_ref)
+);
+
+-- 外运放行凭据。active=待用；路径变化或进入争议立即置 voided 且不恢复；
+-- redeemed 为已核销事实，永久保留。
+CREATE TABLE IF NOT EXISTS release_permits (
+    permit_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL REFERENCES tour_works(work_id),
+    custodian_venue_id TEXT NOT NULL REFERENCES venues(venue_id),
+    status TEXT NOT NULL
+        CHECK (status IN ('active', 'voided', 'redeemed')),
+    path_fingerprint TEXT NOT NULL,
+    issued_at TEXT NOT NULL,
+    issued_seq INTEGER NOT NULL,
+    voided_at TEXT,
+    voided_seq INTEGER,
+    void_reason TEXT,
+    redeemed_at TEXT,
+    redeemed_seq INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_permits_work ON release_permits(work_id, status);
+CREATE INDEX IF NOT EXISTS idx_permits_venue ON release_permits(custodian_venue_id);
 """
 
 
@@ -257,6 +333,34 @@ def init_db(db_path: str | Path) -> None:
     conn = connect(db_path)
     try:
         conn.execute("PRAGMA journal_mode = WAL")
+        # 老版本 tokens 表没有 venue 角色和 venue_id 列；在空引用下重建即可，
+        # tokens 不被任何外键引用，无需关闭 foreign_keys。
+        token_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(tokens)").fetchall()
+        }
+        need_token_migration = bool(token_columns) and "venue_id" not in token_columns
+        if need_token_migration:
+            conn.executescript(
+                """
+                ALTER TABLE tokens RENAME TO tokens_legacy;
+                CREATE TABLE tokens (
+                    token TEXT PRIMARY KEY,
+                    role TEXT NOT NULL
+                        CHECK (role IN ('librarian', 'author', 'group', 'venue')),
+                    author_id TEXT REFERENCES authors(author_id),
+                    group_id TEXT REFERENCES groups(group_id),
+                    venue_id TEXT REFERENCES venues(venue_id),
+                    label TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO tokens(token, role, author_id, group_id, venue_id,
+                                   label, created_at)
+                SELECT token, role, author_id, group_id, NULL, label, created_at
+                FROM tokens_legacy;
+                DROP TABLE tokens_legacy;
+                """
+            )
         conn.executescript(SCHEMA)
         conn.execute(
             """
@@ -266,7 +370,7 @@ def init_db(db_path: str | Path) -> None:
             (DEFAULT_LIBRARIAN_TOKEN, now_iso()),
         )
         conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')"
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2')"
         )
     finally:
         conn.close()
@@ -718,10 +822,11 @@ def create_group(conn: sqlite3.Connection, body: dict) -> dict:
 
 def create_token(conn: sqlite3.Connection, body: dict) -> dict:
     role = str(body.get("role", "")).strip()
-    if role not in ("librarian", "author", "group"):
-        raise ValidationError("role 必须是 librarian、author 或 group")
+    if role not in ("librarian", "author", "group", "venue"):
+        raise ValidationError("role 必须是 librarian、author、group 或 venue")
     author_id = str(body.get("author_id", "")).strip() or None
     group_id = str(body.get("group_id", "")).strip() or None
+    venue_id = str(body.get("venue_id", "")).strip() or None
     label = str(body.get("label", "")).strip()
 
     if role == "author":
@@ -740,22 +845,32 @@ def create_token(conn: sqlite3.Connection, body: dict) -> dict:
         ).fetchone()
         if group is None:
             raise NotFoundError(f"参观团不存在: {group_id}")
+    if role == "venue":
+        if not venue_id:
+            raise ValidationError("venue 令牌需要 venue_id")
+        venue = conn.execute(
+            "SELECT 1 FROM venues WHERE venue_id = ?", (venue_id,)
+        ).fetchone()
+        if venue is None:
+            raise NotFoundError(f"场馆不存在: {venue_id}")
 
     token = f"{role[:3]}_" + secrets.token_urlsafe(24)
     now = now_iso()
     with write_transaction(conn):
         conn.execute(
             """
-            INSERT INTO tokens(token, role, author_id, group_id, label, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO tokens(token, role, author_id, group_id, venue_id,
+                               label, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (token, role, author_id, group_id, label, now),
+            (token, role, author_id, group_id, venue_id, label, now),
         )
     return {
         "token": token,
         "role": role,
         "author_id": author_id,
         "group_id": group_id,
+        "venue_id": venue_id,
         "label": label,
         "created_at": now,
     }
@@ -1722,6 +1837,1125 @@ def get_publication_request(conn: sqlite3.Connection, request_id: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 巡展物流：场馆登记、纸单交接、保管推理、争议裁决、外运放行
+# ---------------------------------------------------------------------------
+
+
+INTAKE_PREFIX = "intake:"
+HANDOFF_PREFIX = "handoff:"
+
+
+def intake_node_ref(intake_number: str) -> str:
+    return f"{INTAKE_PREFIX}{intake_number}"
+
+
+def handoff_node_ref(paper_number: str) -> str:
+    return f"{HANDOFF_PREFIX}{paper_number}"
+
+
+def check_id(value: object, field: str) -> str:
+    text = str(value or "").strip()
+    if not ID_RE.match(text):
+        raise ValidationError(f"{field} 非法或缺失")
+    return text
+
+
+def check_number(value: object, field: str, *, required: bool = True) -> str | None:
+    if value is None:
+        if required:
+            raise ValidationError(f"{field} 不能为空")
+        return None
+    text = str(value).strip()
+    if not text:
+        if required:
+            raise ValidationError(f"{field} 不能为空")
+        return None
+    if not NUMBER_RE.match(text):
+        raise ValidationError(f"{field} 编号格式非法")
+    return text
+
+
+def venue_exists(conn: sqlite3.Connection, venue_id: str) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM venues WHERE venue_id = ?", (venue_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFoundError(f"场馆不存在: {venue_id}")
+    return row
+
+
+def register_venue(conn: sqlite3.Connection, body: dict) -> dict:
+    venue_id = check_id(body.get("venue_id"), "venue_id")
+    name = str(body.get("name") or venue_id).strip()
+    if not name:
+        raise ValidationError("场馆名称不能为空")
+    issue_token = bool(body.get("issue_token", True))
+
+    with write_transaction(conn):
+        exists = conn.execute(
+            "SELECT 1 FROM venues WHERE venue_id = ?", (venue_id,)
+        ).fetchone()
+        if exists:
+            raise ConflictError(f"场馆已登记: {venue_id}")
+        now = now_iso()
+        conn.execute(
+            "INSERT INTO venues(venue_id, name, created_at) VALUES (?, ?, ?)",
+            (venue_id, name, now),
+        )
+        token = None
+        if issue_token:
+            token = "ven_" + secrets.token_urlsafe(24)
+            conn.execute(
+                """
+                INSERT INTO tokens(token, role, venue_id, label, created_at)
+                VALUES (?, 'venue', ?, ?, ?)
+                """,
+                (token, venue_id, f"场馆办理身份令牌：{name}", now),
+            )
+        add_event(
+            conn,
+            "venue_registered",
+            detail={"venue_id": venue_id, "name": name, "token_issued": token is not None},
+        )
+    return {
+        "venue_id": venue_id,
+        "name": name,
+        "token": token,
+        "token_role": "venue" if token else None,
+        "message": "场馆办理身份已登记；场馆令牌只可办理本站参与的物流单据。",
+    }
+
+
+def list_venues(conn: sqlite3.Connection) -> dict:
+    rows = conn.execute(
+        """
+        SELECT v.venue_id, v.name, v.created_at,
+               (SELECT COUNT(*) FROM tour_works t WHERE t.start_venue_id = v.venue_id)
+                   AS registered_work_count,
+               (SELECT COUNT(*) FROM release_permits p
+                 WHERE p.custodian_venue_id = v.venue_id) AS permit_count
+        FROM venues v ORDER BY v.venue_id
+        """
+    ).fetchall()
+    return {"venues": [dict(row) for row in rows]}
+
+
+def register_tour_work(conn: sqlite3.Connection, body: dict) -> dict:
+    work_id = check_id(body.get("work_id"), "work_id")
+    logistics_number = check_number(body.get("logistics_number"), "logistics_number")
+    start_venue_id = check_id(body.get("start_venue_id"), "start_venue_id")
+    intake_number = check_number(body.get("intake_number"), "intake_number")
+
+    with write_transaction(conn):
+        work = conn.execute(
+            "SELECT work_id, title FROM works WHERE work_id = ?", (work_id,)
+        ).fetchone()
+        if work is None:
+            raise NotFoundError(f"作品未在开馆前登记: {work_id}")
+        venue_exists(conn, start_venue_id)
+        already = conn.execute(
+            "SELECT 1 FROM tour_works WHERE work_id = ?", (work_id,)
+        ).fetchone()
+        if already:
+            raise ConflictError(f"作品已登记巡展物流: {work_id}")
+        dup_logistics = conn.execute(
+            "SELECT work_id FROM tour_works WHERE logistics_number = ?",
+            (logistics_number,),
+        ).fetchone()
+        if dup_logistics:
+            raise ConflictError(
+                "物流编号已被另一件作品占用",
+                {"logistics_number": logistics_number, "work_id": dup_logistics["work_id"]},
+            )
+        dup_intake = conn.execute(
+            "SELECT 1 FROM tour_works WHERE intake_number = ?",
+            (intake_number,),
+        ).fetchone()
+        if dup_intake:
+            raise ConflictError(f"入库单号已存在: {intake_number}")
+        now = now_iso()
+        order_seq = add_event(
+            conn,
+            "tour_work_registered",
+            detail={
+                "work_id": work_id,
+                "logistics_number": logistics_number,
+                "start_venue_id": start_venue_id,
+                "intake_number": intake_number,
+            },
+        )
+        conn.execute(
+            """
+            INSERT INTO tour_works(
+                work_id, logistics_number, start_venue_id, intake_number,
+                registered_at, order_seq
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (work_id, logistics_number, start_venue_id, intake_number, now, order_seq),
+        )
+    return {
+        "work_id": work_id,
+        "logistics_number": logistics_number,
+        "start_venue_id": start_venue_id,
+        "intake_number": intake_number,
+        "intake_node_ref": intake_node_ref(intake_number),
+        "custodian_venue_id": start_venue_id,
+        "state": "undisputed",
+        "message": "巡展物流已登记；起始入库节点即当前保管方。",
+    }
+
+
+def _load_tour_work(conn: sqlite3.Connection, work_id: str) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM tour_works WHERE work_id = ?", (work_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFoundError(f"作品未登记巡展物流: {work_id}")
+    return row
+
+
+def _handoff_canonical(
+    work_id: str,
+    sender_venue_id: str,
+    paper_number: str,
+    destination_venue_id: str,
+    predecessor_ref: str | None,
+) -> str:
+    return hashlib.sha256(
+        canonical_json(
+            {
+                "work_id": work_id,
+                "sender_venue_id": sender_venue_id,
+                "paper_number": paper_number,
+                "destination_venue_id": destination_venue_id,
+                "predecessor_ref": predecessor_ref,
+            }
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _build_handoff_matches(
+    conn: sqlite3.Connection, tour_work: sqlite3.Row
+) -> list[dict]:
+    """把同 (发出场馆, 纸单号) 的双方上报配对，判定 match_state。"""
+    rows = conn.execute(
+        """
+        SELECT * FROM handoff_reports
+        WHERE work_id = ?
+        ORDER BY order_seq, report_id
+        """,
+        (tour_work["work_id"],),
+    ).fetchall()
+
+    groups: dict[tuple[str, str], dict] = {}
+    for row in rows:
+        key = (row["sender_venue_id"], row["paper_number"])
+        group = groups.setdefault(
+            key,
+            {
+                "paper_number": row["paper_number"],
+                "sender_venue_id": row["sender_venue_id"],
+                "node_ref": handoff_node_ref(row["paper_number"]),
+                "reports": [],
+                "sender_reports": [],
+                "receiver_reports": [],
+            },
+        )
+        report = dict(row)
+        group["reports"].append(report)
+        if row["report_kind"] == "sender":
+            group["sender_reports"].append(report)
+        else:
+            group["receiver_reports"].append(report)
+
+    intake_number = tour_work["intake_number"]
+    matches: list[dict] = []
+    for group in groups.values():
+        senders = group["sender_reports"]
+        receivers = group["receiver_reports"]
+        if len(senders) > 1:
+            match_state = "duplicate_sender"
+        elif len(receivers) > 1:
+            match_state = "duplicate_receiver"
+        elif senders and receivers:
+            sender = senders[0]
+            receiver = receivers[0]
+            same_destination = (
+                sender["destination_venue_id"] == receiver["destination_venue_id"]
+            )
+            same_predecessor = (
+                (sender["predecessor_ref"] or None)
+                == (receiver["predecessor_ref"] or None)
+            )
+            match_state = (
+                "matched" if same_destination and same_predecessor else "content_conflict"
+            )
+        elif senders:
+            match_state = "sender_only"
+        else:
+            match_state = "receiver_only"
+
+        # 配对成功时以发出方纸单内容为准。
+        primary = senders[0] if senders else receivers[0]
+        predecessor_raw = (primary["predecessor_ref"] or "").strip() or None
+        if predecessor_raw in (None, intake_number):
+            predecessor_node = intake_node_ref(intake_number)
+            predecessor_resolve_state = "resolved"
+        else:
+            same_paper = [
+                other
+                for other in groups.values()
+                if other["paper_number"] == predecessor_raw
+            ]
+            if len(same_paper) > 1:
+                predecessor_node = None
+                predecessor_resolve_state = "ambiguous_predecessor_paper"
+            elif len(same_paper) == 1:
+                predecessor_node = handoff_node_ref(predecessor_raw)
+                predecessor_resolve_state = "resolved"
+            else:
+                predecessor_node = None
+                predecessor_resolve_state = "missing_predecessor"
+
+        group.update(
+            {
+                "match_state": match_state,
+                "destination_venue_id": primary["destination_venue_id"],
+                "predecessor_ref": predecessor_raw,
+                "predecessor_node_ref": predecessor_node,
+                "predecessor_resolve_state": predecessor_resolve_state,
+            }
+        )
+        matches.append(group)
+
+    matches.sort(key=lambda item: (item["sender_venue_id"], item["paper_number"]))
+    return matches
+
+
+def compute_work_logistics(conn: sqlite3.Connection, work_id: str) -> dict:
+    """沿入库和合格交接计算保管方、争议、有效路径与放行指纹。
+
+    合格条件（不动点）：
+      * 入库根节点始终合格；
+      * 交接节点合格，当且仅当双方上报相符，且其有效前序节点合格并把保管
+        交给该交接的发出方。
+    某节点有两张及以上合格后继时进入争议；裁决后只沿选中后继继续，
+    其余分支保留供核查。
+    """
+    tour_work = _load_tour_work(conn, work_id)
+    root_ref = intake_node_ref(tour_work["intake_number"])
+    root = {
+        "node_ref": root_ref,
+        "kind": "intake",
+        "venue_id": tour_work["start_venue_id"],
+        "paper_number": None,
+    }
+    matches = _build_handoff_matches(conn, tour_work)
+    match_by_node = {group["node_ref"]: group for group in matches}
+
+    # 候选后继图：只收录双方相符、前序可解析的配对。
+    successors: dict[str, list[dict]] = {root_ref: []}
+    for group in matches:
+        successors.setdefault(group["node_ref"], [])
+        group["qualified"] = False
+        if group["match_state"] != "matched":
+            group["qualified_reason"] = f"match_state={group['match_state']}"
+            continue
+        if group["predecessor_resolve_state"] != "resolved":
+            group["qualified_reason"] = group["predecessor_resolve_state"]
+            continue
+        successors.setdefault(group["predecessor_node_ref"], []).append(group)
+
+    # 合格性不动点：前序合格，后继才合格。
+    qualified: dict[str, bool] = {root_ref: True}
+    changed = True
+    while changed:
+        changed = False
+        for predecessor_ref, children in successors.items():
+            if not qualified.get(predecessor_ref):
+                for child in children:
+                    if qualified.get(child["node_ref"]):
+                        qualified[child["node_ref"]] = False
+                        child["qualified"] = False
+                        child["qualified_reason"] = "predecessor_not_qualified"
+                        changed = True
+                continue
+            for child in children:
+                if not qualified.get(child["node_ref"]):
+                    qualified[child["node_ref"]] = True
+                    child["qualified"] = True
+                    child["qualified_reason"] = "qualified"
+                    changed = True
+
+    adjudication_rows = conn.execute(
+        """
+        SELECT * FROM handoff_adjudications
+        WHERE work_id = ? ORDER BY order_seq
+        """,
+        (work_id,),
+    ).fetchall()
+    adjudications = {
+        row["node_ref"]: dict(row) for row in adjudication_rows
+    }
+
+    # 沿有效规则从根节点遍历，记录争议与裁决后的唯一去向。
+    path_nodes: list[dict] = [root]
+    effective_node_refs = {root_ref}
+    disputes: list[dict] = []
+    state = "undisputed"
+    current_ref = root_ref
+    current_venue = tour_work["start_venue_id"]
+
+    while True:
+        eligible = [
+            child
+            for child in successors.get(current_ref, [])
+            if child.get("qualified")
+        ]
+        chosen_ref: str | None = None
+        adjudication = adjudications.get(current_ref)
+        if adjudication is not None:
+            chosen_ref = handoff_node_ref(adjudication["chosen_paper_number"])
+            eligible = [
+                child for child in eligible if child["node_ref"] == chosen_ref
+            ]
+
+        if not eligible:
+            break
+
+        if len(eligible) >= 2 and adjudication is None:
+            state = "disputed"
+            disputes.append(
+                {
+                    "node_ref": current_ref,
+                    "custodian_venue_id": current_venue,
+                    "eligible_paper_numbers": sorted(
+                        child["paper_number"] for child in eligible
+                    ),
+                    "eligible_destinations": [
+                        {
+                            "paper_number": child["paper_number"],
+                            "destination_venue_id": child["destination_venue_id"],
+                            "node_ref": child["node_ref"],
+                        }
+                        for child in eligible
+                    ],
+                    "adjudication": None,
+                }
+            )
+            break
+
+        chosen = eligible[0]
+        if adjudication is not None:
+            disputes.append(
+                {
+                    "node_ref": current_ref,
+                    "custodian_venue_id": current_venue,
+                    "eligible_paper_numbers": sorted(
+                        child["paper_number"]
+                        for child in successors.get(current_ref, [])
+                        if child.get("qualified")
+                    ),
+                    "eligible_destinations": [
+                        {
+                            "paper_number": child["paper_number"],
+                            "destination_venue_id": child["destination_venue_id"],
+                            "node_ref": child["node_ref"],
+                        }
+                        for child in successors.get(current_ref, [])
+                        if child.get("qualified")
+                    ],
+                    "adjudication": {
+                        "adjudication_id": adjudication["adjudication_id"],
+                        "chosen_paper_number": adjudication["chosen_paper_number"],
+                        "reason": adjudication["reason"],
+                        "created_at": adjudication["created_at"],
+                        "order_seq": adjudication["order_seq"],
+                    },
+                }
+            )
+        path_nodes.append(
+            {
+                "node_ref": chosen["node_ref"],
+                "kind": "handoff",
+                "venue_id": chosen["destination_venue_id"],
+                "paper_number": chosen["paper_number"],
+            }
+        )
+        effective_node_refs.add(chosen["node_ref"])
+        current_ref = chosen["node_ref"]
+        current_venue = chosen["destination_venue_id"]
+
+    # 合格但不在有效路径上的节点：争议中未被选中的分支，保留供核查。
+    for group in matches:
+        group["on_active_path"] = group["node_ref"] in effective_node_refs
+        group["on_deselected_branch"] = (
+            group.get("qualified", False)
+            and group["node_ref"] not in effective_node_refs
+        )
+
+    fingerprint = canonical_json(
+        [
+            {"node_ref": node["node_ref"], "venue_id": node["venue_id"]}
+            for node in path_nodes
+        ]
+    )
+
+    return {
+        "work_id": work_id,
+        "logistics_number": tour_work["logistics_number"],
+        "start_venue_id": tour_work["start_venue_id"],
+        "intake_number": tour_work["intake_number"],
+        "root_node_ref": root_ref,
+        "state": state,
+        "custodian_venue_id": current_venue,
+        "custodian_node_ref": current_ref,
+        "last_undisputed_custodian_venue_id": (
+            disputes[-1]["custodian_venue_id"] if disputes else current_venue
+        ),
+        "path": path_nodes,
+        "path_fingerprint": fingerprint,
+        "disputes": disputes,
+        "matches": matches,
+        "adjudications": [adjudications[key] for key in sorted(adjudications)],
+    }
+
+
+def _void_active_permits(
+    conn: sqlite3.Connection, logistics: dict, reason: str
+) -> list[str]:
+    """路径变化或进入争议时，立即作废尚未核销的放行凭据；不随裁决恢复。"""
+    active_rows = conn.execute(
+        """
+        SELECT * FROM release_permits
+        WHERE work_id = ? AND status = 'active'
+        """,
+        (logistics["work_id"],),
+    ).fetchall()
+    voided_ids: list[str] = []
+    now = now_iso()
+    for row in active_rows:
+        must_void = (
+            logistics["state"] == "disputed"
+            or row["path_fingerprint"] != logistics["path_fingerprint"]
+        )
+        if not must_void:
+            continue
+        if logistics["state"] == "disputed":
+            detail_reason = "DISPUTE_OPENED"
+        else:
+            detail_reason = reason
+        seq = add_event(
+            conn,
+            "release_permit_voided",
+            detail={
+                "permit_id": row["permit_id"],
+                "work_id": logistics["work_id"],
+                "reason": detail_reason,
+                "issued_fingerprint": row["path_fingerprint"],
+                "current_fingerprint": logistics["path_fingerprint"],
+                "state": logistics["state"],
+            },
+        )
+        conn.execute(
+            """
+            UPDATE release_permits
+            SET status = 'voided', voided_at = ?, voided_seq = ?, void_reason = ?
+            WHERE permit_id = ?
+            """,
+            (now, seq, detail_reason, row["permit_id"]),
+        )
+        voided_ids.append(row["permit_id"])
+    return voided_ids
+
+
+def submit_handoff_report(
+    conn: sqlite3.Connection, reporter_venue_id: str, body: dict
+) -> tuple[int, dict, dict[str, str]]:
+    work_id = check_id(body.get("work_id"), "work_id")
+    paper_number = check_number(body.get("paper_number"), "paper_number")
+    sender_venue_id = check_id(body.get("sender_venue_id"), "sender_venue_id")
+    destination_venue_id = check_id(
+        body.get("destination_venue_id"), "destination_venue_id"
+    )
+    predecessor_ref = check_number(
+        body.get("predecessor_ref"), "predecessor_ref", required=False
+    )
+
+    if sender_venue_id == destination_venue_id:
+        raise ValidationError("发出场馆与目的场馆不能相同")
+    # 上报者必须是本张纸单（按本次上报内容）的发出方或其指定接收方。
+    # 双方内容是否相符由后续配对判定，冲突单据仍要原样保留供核查。
+    if reporter_venue_id not in (sender_venue_id, destination_venue_id):
+        raise ApiError(
+            403,
+            "FORBIDDEN",
+            "只有交接的发出方或其指定接收方可以上报该纸单",
+            {
+                "reporter_venue_id": reporter_venue_id,
+                "sender_venue_id": sender_venue_id,
+                "destination_venue_id": destination_venue_id,
+            },
+        )
+    report_kind = (
+        "sender" if reporter_venue_id == sender_venue_id else "receiver"
+    )
+    payload_hash = _handoff_canonical(
+        work_id,
+        sender_venue_id,
+        paper_number,
+        destination_venue_id,
+        predecessor_ref,
+    )
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        tour_work = _load_tour_work(conn, work_id)
+        venue_exists(conn, sender_venue_id)
+        venue_exists(conn, destination_venue_id)
+        if predecessor_ref is not None and predecessor_ref == tour_work["intake_number"]:
+            pass  # 指向起始入库单，合法。
+
+        existing = conn.execute(
+            """
+            SELECT * FROM handoff_reports
+            WHERE reporter_venue_id = ? AND sender_venue_id = ? AND paper_number = ?
+            """,
+            (reporter_venue_id, sender_venue_id, paper_number),
+        ).fetchone()
+        if existing is not None:
+            if existing["payload_hash"] != payload_hash:
+                raise ApiError(
+                    409,
+                    "HANDOFF_REPORT_REUSED",
+                    "本馆已就该发出场馆和纸单号上报过不同内容；编号不能改内容重报",
+                    {
+                        "report_id": existing["report_id"],
+                        "reporter_venue_id": reporter_venue_id,
+                        "sender_venue_id": sender_venue_id,
+                        "paper_number": paper_number,
+                    },
+                )
+            logistics = compute_work_logistics(conn, work_id)
+            match = next(
+                (
+                    group
+                    for group in logistics["matches"]
+                    if group["paper_number"] == paper_number
+                    and group["sender_venue_id"] == sender_venue_id
+                ),
+                None,
+            )
+            response = _report_response(existing, match)
+            conn.execute("COMMIT")
+            return (
+                200,
+                response,
+                {
+                    "X-Idempotent-Replay": "true",
+                    "X-Report-Id": existing["report_id"],
+                },
+            )
+
+        report_id = new_id("hrep")
+        now = now_iso()
+        order_seq = add_event(
+            conn,
+            "handoff_report_recorded",
+            detail={
+                "report_id": report_id,
+                "work_id": work_id,
+                "reporter_venue_id": reporter_venue_id,
+                "sender_venue_id": sender_venue_id,
+                "paper_number": paper_number,
+                "destination_venue_id": destination_venue_id,
+                "predecessor_ref": predecessor_ref,
+                "report_kind": report_kind,
+            },
+        )
+        conn.execute(
+            """
+            INSERT INTO handoff_reports(
+                report_id, work_id, reporter_venue_id, sender_venue_id,
+                paper_number, destination_venue_id, predecessor_ref,
+                report_kind, payload_hash, created_at, order_seq
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                report_id,
+                work_id,
+                reporter_venue_id,
+                sender_venue_id,
+                paper_number,
+                destination_venue_id,
+                predecessor_ref,
+                report_kind,
+                payload_hash,
+                now,
+                order_seq,
+            ),
+        )
+        logistics = compute_work_logistics(conn, work_id)
+        voided_ids = _void_active_permits(conn, logistics, "PATH_CHANGED")
+        match = next(
+            group
+            for group in logistics["matches"]
+            if group["paper_number"] == paper_number
+            and group["sender_venue_id"] == sender_venue_id
+        )
+        stored = conn.execute(
+            "SELECT * FROM handoff_reports WHERE report_id = ?", (report_id,)
+        ).fetchone()
+        response = _report_response(stored, match)
+        response["voided_permit_ids"] = voided_ids
+        conn.execute("COMMIT")
+        return 201, response, {"X-Report-Id": report_id}
+    except ApiError:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def _report_response(row: sqlite3.Row, match: dict | None) -> dict:
+    result = dict(row)
+    result.pop("payload_hash", None)
+    result["node_ref"] = handoff_node_ref(row["paper_number"])
+    if match is not None:
+        result["match_state"] = match["match_state"]
+        result["qualified"] = bool(match.get("qualified"))
+        result["qualified_reason"] = match.get("qualified_reason")
+        result["on_active_path"] = bool(match.get("on_active_path"))
+        result["on_deselected_branch"] = bool(match.get("on_deselected_branch"))
+    else:
+        result["match_state"] = None
+        result["qualified"] = False
+        result["on_active_path"] = False
+        result["on_deselected_branch"] = False
+    return result
+
+
+def _permit_dict(row: sqlite3.Row) -> dict:
+    result = dict(row)
+    result["active"] = row["status"] == "active"
+    result["redeemed"] = row["status"] == "redeemed"
+    result["voided"] = row["status"] == "voided"
+    return result
+
+
+def work_logistics_detail(conn: sqlite3.Connection, work_id: str) -> dict:
+    logistics = compute_work_logistics(conn, work_id)
+    reports = conn.execute(
+        "SELECT * FROM handoff_reports WHERE work_id = ? ORDER BY order_seq",
+        (work_id,),
+    ).fetchall()
+    report_payload = []
+    for row in reports:
+        match = next(
+            (
+                group
+                for group in logistics["matches"]
+                if group["paper_number"] == row["paper_number"]
+                and group["sender_venue_id"] == row["sender_venue_id"]
+            ),
+            None,
+        )
+        report_payload.append(_report_response(row, match))
+
+    matches_payload = []
+    for group in logistics["matches"]:
+        matches_payload.append(
+            {
+                "paper_number": group["paper_number"],
+                "node_ref": group["node_ref"],
+                "sender_venue_id": group["sender_venue_id"],
+                "destination_venue_id": group["destination_venue_id"],
+                "predecessor_ref": group["predecessor_ref"],
+                "predecessor_node_ref": group["predecessor_node_ref"],
+                "predecessor_resolve_state": group["predecessor_resolve_state"],
+                "match_state": group["match_state"],
+                "qualified": bool(group.get("qualified")),
+                "qualified_reason": group.get("qualified_reason"),
+                "on_active_path": bool(group.get("on_active_path")),
+                "on_deselected_branch": bool(group.get("on_deselected_branch")),
+                "reports": [
+                    {
+                        "report_id": report["report_id"],
+                        "reporter_venue_id": report["reporter_venue_id"],
+                        "report_kind": report["report_kind"],
+                        "order_seq": report["order_seq"],
+                        "created_at": report["created_at"],
+                    }
+                    for report in group["reports"]
+                ],
+            }
+        )
+
+    permits = conn.execute(
+        "SELECT * FROM release_permits WHERE work_id = ? ORDER BY issued_seq",
+        (work_id,),
+    ).fetchall()
+    return {
+        **{key: logistics[key] for key in (
+            "work_id",
+            "logistics_number",
+            "start_venue_id",
+            "intake_number",
+            "root_node_ref",
+            "state",
+            "custodian_venue_id",
+            "custodian_node_ref",
+            "last_undisputed_custodian_venue_id",
+            "path",
+            "path_fingerprint",
+            "disputes",
+            "adjudications",
+        )},
+        "handoffs": matches_payload,
+        "reports": report_payload,
+        "release_permits": [_permit_dict(row) for row in permits],
+    }
+
+
+def list_tour_works(conn: sqlite3.Connection) -> dict:
+    rows = conn.execute(
+        "SELECT work_id FROM tour_works ORDER BY registered_at, work_id"
+    ).fetchall()
+    works = []
+    for row in rows:
+        logistics = compute_work_logistics(conn, row["work_id"])
+        works.append(
+            {
+                "work_id": logistics["work_id"],
+                "logistics_number": logistics["logistics_number"],
+                "start_venue_id": logistics["start_venue_id"],
+                "intake_number": logistics["intake_number"],
+                "state": logistics["state"],
+                "custodian_venue_id": logistics["custodian_venue_id"],
+                "custodian_node_ref": logistics["custodian_node_ref"],
+                "last_undisputed_custodian_venue_id":
+                    logistics["last_undisputed_custodian_venue_id"],
+                "dispute_count": len(logistics["disputes"]),
+            }
+        )
+    return {"works": works}
+
+
+def adjudicate_handoff(
+    conn: sqlite3.Connection, work_id: str, node_ref: str, body: dict
+) -> dict:
+    work_id = check_id(work_id, "work_id")
+    if not (node_ref.startswith(INTAKE_PREFIX) or node_ref.startswith(HANDOFF_PREFIX)):
+        raise ValidationError("node_ref 必须是 intake:<入库单号> 或 handoff:<纸单号>")
+    chosen_paper_number = check_number(
+        body.get("chosen_paper_number"), "chosen_paper_number"
+    )
+    reason = str(body.get("reason") or "").strip()
+    if not reason:
+        raise ValidationError("裁决必须记下原因 reason")
+
+    with write_transaction(conn):
+        logistics = compute_work_logistics(conn, work_id)
+        known_refs = {logistics["root_node_ref"]}
+        known_refs.update(group["node_ref"] for group in logistics["matches"])
+        if node_ref not in known_refs:
+            raise NotFoundError(f"前序节点不存在: {node_ref}")
+
+        existing = conn.execute(
+            "SELECT 1 FROM handoff_adjudications WHERE work_id = ? AND node_ref = ?",
+            (work_id, node_ref),
+        ).fetchone()
+        if existing:
+            raise ConflictError(
+                "该前序节点已有裁决；裁决记录保留，不能改判",
+                {"work_id": work_id, "node_ref": node_ref},
+            )
+
+        eligible = [
+            group
+            for group in logistics["matches"]
+            if group.get("qualified")
+            and group["predecessor_node_ref"] == node_ref
+        ]
+        if len(eligible) < 2:
+            raise ConflictError(
+                "该节点当前没有两张及以上合格后继，无需裁决",
+                {
+                    "node_ref": node_ref,
+                    "eligible_paper_numbers": [
+                        group["paper_number"] for group in eligible
+                    ],
+                },
+            )
+        chosen = next(
+            (
+                group
+                for group in eligible
+                if group["paper_number"] == chosen_paper_number
+            ),
+            None,
+        )
+        if chosen is None:
+            raise ValidationError(
+                "选中的纸单不是该节点下的合格后继",
+                {
+                    "node_ref": node_ref,
+                    "eligible_paper_numbers": [
+                        group["paper_number"] for group in eligible
+                    ],
+                },
+            )
+
+        adjudication_id = new_id("adjd")
+        now = now_iso()
+        order_seq = add_event(
+            conn,
+            "handoff_adjudicated",
+            detail={
+                "adjudication_id": adjudication_id,
+                "work_id": work_id,
+                "node_ref": node_ref,
+                "chosen_paper_number": chosen_paper_number,
+                "reason": reason,
+            },
+        )
+        conn.execute(
+            """
+            INSERT INTO handoff_adjudications(
+                adjudication_id, work_id, node_ref, chosen_paper_number,
+                reason, created_at, order_seq
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                adjudication_id,
+                work_id,
+                node_ref,
+                chosen_paper_number,
+                reason,
+                now,
+                order_seq,
+            ),
+        )
+        logistics_after = compute_work_logistics(conn, work_id)
+        voided_ids = _void_active_permits(conn, logistics_after, "PATH_CHANGED")
+
+    return {
+        "adjudication_id": adjudication_id,
+        "work_id": work_id,
+        "node_ref": node_ref,
+        "chosen_paper_number": chosen_paper_number,
+        "chosen_node_ref": handoff_node_ref(chosen_paper_number),
+        "reason": reason,
+        "state_after": logistics_after["state"],
+        "custodian_venue_id_after": logistics_after["custodian_venue_id"],
+        "voided_permit_ids": voided_ids,
+        "order_seq": order_seq,
+        "message": "裁决后该前序单下只承认选中去向；其他去向及其后续单据保留供核查。",
+    }
+
+
+def issue_release_permit(conn: sqlite3.Connection, work_id: str) -> dict:
+    work_id = check_id(work_id, "work_id")
+    with write_transaction(conn):
+        logistics = compute_work_logistics(conn, work_id)
+        if logistics["state"] != "undisputed":
+            raise ConflictError(
+                "作品存在未裁决争议，不能签发外运放行凭据",
+                {
+                    "work_id": work_id,
+                    "state": logistics["state"],
+                    "disputes": logistics["disputes"],
+                },
+            )
+        active = conn.execute(
+            "SELECT permit_id FROM release_permits WHERE work_id = ? AND status = 'active'",
+            (work_id,),
+        ).fetchall()
+        if active:
+            raise ApiError(
+                409,
+                "PERMIT_ALREADY_ACTIVE",
+                "同一作品同一时刻只能有一张待用放行凭据",
+                {"work_id": work_id, "active_permit_ids": [row["permit_id"] for row in active]},
+            )
+        permit_id = new_id("perm")
+        now = now_iso()
+        order_seq = add_event(
+            conn,
+            "release_permit_issued",
+            detail={
+                "permit_id": permit_id,
+                "work_id": work_id,
+                "custodian_venue_id": logistics["custodian_venue_id"],
+                "path_fingerprint": logistics["path_fingerprint"],
+            },
+        )
+        conn.execute(
+            """
+            INSERT INTO release_permits(
+                permit_id, work_id, custodian_venue_id, status,
+                path_fingerprint, issued_at, issued_seq
+            ) VALUES (?, ?, ?, 'active', ?, ?, ?)
+            """,
+            (
+                permit_id,
+                work_id,
+                logistics["custodian_venue_id"],
+                logistics["path_fingerprint"],
+                now,
+                order_seq,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM release_permits WHERE permit_id = ?", (permit_id,)
+        ).fetchone()
+    return _permit_dict(row)
+
+
+def redeem_release_permit(
+    conn: sqlite3.Connection, venue_id: str, permit_id: str
+) -> dict:
+    with write_transaction(conn):
+        row = conn.execute(
+            "SELECT * FROM release_permits WHERE permit_id = ?", (permit_id,)
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"放行凭据不存在: {permit_id}")
+        if row["custodian_venue_id"] != venue_id:
+            raise ApiError(
+                403,
+                "FORBIDDEN",
+                "只有凭据上的保管场馆可以核销",
+                {"permit_id": permit_id, "custodian_venue_id": row["custodian_venue_id"]},
+            )
+        if row["status"] == "redeemed":
+            raise ConflictError(
+                "该凭据已核销，不能重复核销",
+                {"permit_id": permit_id, "redeemed_at": row["redeemed_at"]},
+            )
+        if row["status"] == "voided":
+            raise ConflictError(
+                "该凭据已因保管路径变化失效，不能核销",
+                {"permit_id": permit_id, "void_reason": row["void_reason"]},
+            )
+        now = now_iso()
+        order_seq = add_event(
+            conn,
+            "release_permit_redeemed",
+            detail={
+                "permit_id": permit_id,
+                "work_id": row["work_id"],
+                "venue_id": venue_id,
+            },
+        )
+        conn.execute(
+            """
+            UPDATE release_permits
+            SET status = 'redeemed', redeemed_at = ?, redeemed_seq = ?
+            WHERE permit_id = ?
+            """,
+            (now, order_seq, permit_id),
+        )
+        row = conn.execute(
+            "SELECT * FROM release_permits WHERE permit_id = ?", (permit_id,)
+        ).fetchone()
+    return _permit_dict(row)
+
+
+def venue_handoffs(conn: sqlite3.Connection, venue_id: str) -> dict:
+    rows = conn.execute(
+        """
+        SELECT DISTINCT work_id FROM handoff_reports
+        WHERE reporter_venue_id = ? OR sender_venue_id = ? OR destination_venue_id = ?
+        ORDER BY work_id
+        """,
+        (venue_id, venue_id, venue_id),
+    ).fetchall()
+    handoffs: list[dict] = []
+    for row in rows:
+        logistics = compute_work_logistics(conn, row["work_id"])
+        for report in conn.execute(
+            """
+            SELECT * FROM handoff_reports
+            WHERE work_id = ?
+              AND (reporter_venue_id = ? OR sender_venue_id = ? OR destination_venue_id = ?)
+            ORDER BY order_seq
+            """,
+            (row["work_id"], venue_id, venue_id, venue_id),
+        ):
+            match = next(
+                (
+                    group
+                    for group in logistics["matches"]
+                    if group["paper_number"] == report["paper_number"]
+                    and group["sender_venue_id"] == report["sender_venue_id"]
+                ),
+                None,
+            )
+            item = _report_response(report, match)
+            item["logistics_number"] = logistics["logistics_number"]
+            handoffs.append(item)
+    return {"venue_id": venue_id, "handoffs": handoffs}
+
+
+def venue_custody(conn: sqlite3.Connection, venue_id: str) -> dict:
+    rows = conn.execute(
+        "SELECT work_id FROM tour_works ORDER BY registered_at, work_id"
+    ).fetchall()
+    custody = []
+    for row in rows:
+        logistics = compute_work_logistics(conn, row["work_id"])
+        if (
+            logistics["state"] == "undisputed"
+            and logistics["custodian_venue_id"] == venue_id
+        ):
+            custody.append(
+                {
+                    "work_id": logistics["work_id"],
+                    "logistics_number": logistics["logistics_number"],
+                    "custodian_venue_id": logistics["custodian_venue_id"],
+                    "custodian_node_ref": logistics["custodian_node_ref"],
+                    "path_length": len(logistics["path"]),
+                }
+            )
+    return {"venue_id": venue_id, "works_in_custody": custody}
+
+
+def venue_permits(conn: sqlite3.Connection, venue_id: str) -> dict:
+    rows = conn.execute(
+        """
+        SELECT * FROM release_permits
+        WHERE custodian_venue_id = ?
+        ORDER BY issued_seq
+        """,
+        (venue_id,),
+    ).fetchall()
+    return {
+        "venue_id": venue_id,
+        "release_permits": [_permit_dict(row) for row in rows],
+    }
+
+
+def admin_list_permits(
+    conn: sqlite3.Connection, work_id: str | None, venue_id: str | None
+) -> dict:
+    sql = "SELECT * FROM release_permits WHERE 1 = 1"
+    params: list[str] = []
+    if work_id:
+        sql += " AND work_id = ?"
+        params.append(work_id)
+    if venue_id:
+        sql += " AND custodian_venue_id = ?"
+        params.append(venue_id)
+    sql += " ORDER BY issued_seq"
+    rows = conn.execute(sql, params).fetchall()
+    return {"release_permits": [_permit_dict(row) for row in rows]}
+
+
+# ---------------------------------------------------------------------------
 # HTTP handler
 # ---------------------------------------------------------------------------
 
@@ -2028,6 +3262,121 @@ class CatalogHandler(BaseHTTPRequestHandler):
                 200,
                 get_group_issue(
                     conn, token_row["group_id"], group_issue_match.group(1)
+                ),
+            )
+            return
+
+        # ------------------------------------------------------------------
+        # 巡展物流：馆员接口
+        # ------------------------------------------------------------------
+        if path == "/api/admin/venues" and method == "POST":
+            authenticate(conn, self, "librarian")
+            body = self._read_json()
+            self._send(201, register_venue(conn, body))
+            return
+
+        if path == "/api/admin/venues" and method == "GET":
+            authenticate(conn, self, "librarian")
+            self._send(200, list_venues(conn))
+            return
+
+        if path == "/api/admin/tour-works" and method == "POST":
+            authenticate(conn, self, "librarian")
+            body = self._read_json()
+            self._send(201, register_tour_work(conn, body))
+            return
+
+        if path == "/api/admin/tour-works" and method == "GET":
+            authenticate(conn, self, "librarian")
+            work_id = query.get("work_id", [None])[0]
+            if work_id:
+                self._send(200, work_logistics_detail(conn, work_id))
+            else:
+                self._send(200, list_tour_works(conn))
+            return
+
+        tour_work_match = re.fullmatch(
+            r"/api/admin/tour-works/([^/]+)", path
+        )
+        if tour_work_match and method == "GET":
+            authenticate(conn, self, "librarian")
+            self._send(
+                200, work_logistics_detail(conn, tour_work_match.group(1))
+            )
+            return
+
+        adjudicate_match = re.fullmatch(
+            r"/api/admin/tour-works/([^/]+)/adjudications/([^/]+)", path
+        )
+        if adjudicate_match and method == "POST":
+            authenticate(conn, self, "librarian")
+            body = self._read_json()
+            self._send(
+                201,
+                adjudicate_handoff(
+                    conn,
+                    adjudicate_match.group(1),
+                    adjudicate_match.group(2),
+                    body,
+                ),
+            )
+            return
+
+        permit_issue_match = re.fullmatch(
+            r"/api/admin/tour-works/([^/]+)/release-permits", path
+        )
+        if permit_issue_match and method == "POST":
+            authenticate(conn, self, "librarian")
+            self._read_json()
+            self._send(
+                201, issue_release_permit(conn, permit_issue_match.group(1))
+            )
+            return
+
+        if path == "/api/admin/release-permits" and method == "GET":
+            authenticate(conn, self, "librarian")
+            work_id = query.get("work_id", [None])[0]
+            venue_id = query.get("venue_id", [None])[0]
+            self._send(200, admin_list_permits(conn, work_id, venue_id))
+            return
+
+        # ------------------------------------------------------------------
+        # 巡展物流：场馆自身办理接口（令牌决定场馆身份）
+        # ------------------------------------------------------------------
+        if path == "/api/venues/me/handoff-reports" and method == "POST":
+            token_row = authenticate(conn, self, "venue")
+            body = self._read_json()
+            status, response, headers = submit_handoff_report(
+                conn, token_row["venue_id"], body
+            )
+            self._send(status, response, headers)
+            return
+
+        if path == "/api/venues/me/handoffs" and method == "GET":
+            token_row = authenticate(conn, self, "venue")
+            self._send(200, venue_handoffs(conn, token_row["venue_id"]))
+            return
+
+        if path == "/api/venues/me/custody" and method == "GET":
+            token_row = authenticate(conn, self, "venue")
+            self._send(200, venue_custody(conn, token_row["venue_id"]))
+            return
+
+        if path == "/api/venues/me/release-permits" and method == "GET":
+            token_row = authenticate(conn, self, "venue")
+            self._send(200, venue_permits(conn, token_row["venue_id"]))
+            return
+
+        redeem_match = re.fullmatch(
+            r"/api/venues/me/release-permits/([^/]+)/redeem", path
+        )
+        if redeem_match and method == "POST":
+            token_row = authenticate(conn, self, "venue")
+            self._read_json()
+            self._send(
+                200,
+                redeem_release_permit(
+                    conn, token_row["venue_id"], redeem_match.group(1)
                 ),
             )
             return

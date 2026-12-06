@@ -1,6 +1,6 @@
 # 青少年工艺联展图录刊发后端
 
-用 Python 标准库 + SQLite 实现的 HTTP 服务，支持按参观团分批刊发/更新图录、作者署名授权、团间知识隔离、匿名性检查、请求幂等、下架后事实保留、重启续办以及并发操作的完整顺序。
+用 Python 标准库 + SQLite 实现的 HTTP 服务，支持按参观团分批刊发/更新图录、作者署名授权、团间知识隔离、匿名性检查、请求幂等、下架后事实保留、重启续办以及并发操作的完整顺序；并支持实体作品巡展物流：场馆办理身份、纸单交接乱序补报、保管路径推理、争议裁决与外运放行凭据管理。
 
 ## 1. 快速启动
 
@@ -57,6 +57,15 @@ cd /workspace
 10. 运行撤回/刊发并发竞争和两次刊发并发竞争，并校验每个结果对应的事件顺序。
 
 最近一次完整运行包含 90 项以上断言，全部通过；并发轮次中自然观测到了“刊发先提交”和“撤回先提交”两种串行顺序。
+
+巡展物流乱序补报演示（含“待用凭据因迟到单据失效”的完整复跑）：
+
+```bash
+./examples/logistics_demo.sh
+# 或：python3 -I examples/logistics_demo.py
+```
+
+该脚本演示：场馆登记与办理令牌、接收方先收录/发出方后补报、同编号原样补报返回原凭据与改内容重报拒绝、迟到合格单据触发路径变化与争议、一张待用外运放行凭据为何立即失效且裁决恢复原路径后也不复活、争议裁决与未选中分支保留、凭据只准保管场馆核销一次、场馆视角隔离、两种并发串行顺序以及重启续办。
 
 自动化测试：
 
@@ -240,14 +249,87 @@ possible_author_count(w) >= 2
 - 每个接受/拒绝/撤回响应都携带 `order_seq`，可通过 `/api/admin/events` 审计。
 - 所有状态在 SQLite 文件中提交；重启服务后，幂等记录、已刊标签/署名、下架状态和事件顺序都继续有效。
 
-## 7. 文件结构
+## 7. 巡展物流：纸单交接、保管推理、争议裁决与外运放行
+
+实体作品在多家场馆间巡回，场馆断网时先在纸单上交接、复网后各自补录。后端沿用已开馆登记的作品，并新增“场馆（venue）”角色令牌承担各馆办理身份。
+
+### 7.1 数据模型与合格规则
+
+- 场馆登记后获得 `venue` 令牌；馆员也可通过 `POST /api/admin/tokens` 为已登记场馆补签。
+- 馆员为参加巡展的作品登记：物流编号、起始场馆、起始入库单号。入库节点引用为 `intake:<入库单号>`。
+- 一张交接纸单以“发出场馆 + 纸单号”共同识别，内容包含：作品、目的场馆、上一步的入库单号或交接纸单号。
+- 发出方与接收方各自上报，允许先收录接收记录、也允许尚无前序纸单的单据存在；所有原始上报永久保留。
+- 同一场馆就同一（发出场馆、纸单号）原样补报：返回首次收录凭据并带 `X-Idempotent-Replay: true`；改内容重报：`409 HANDOFF_REPORT_REUSED`。
+- 上报配对状态 `match_state`：
+  - `matched`：双方上报的目的场馆和前序编号都一致；
+  - `content_conflict`：双方都参与但目的或前序不一致；
+  - `sender_only` / `receiver_only`：只有一方上报；
+  - `duplicate_sender` / `duplicate_receiver`：同一身份出现多张上报。
+- **合格（qualified）** 交接需同时满足：双方 `matched`；前序引用能唯一解析；其有效前序节点合格且该节点保管方正是本单发出方。合格性按不动点计算，断链后的单据永不合格。
+- 从入库根节点沿合格交接确定保管方。某个节点有两张及以上同样合格的后继单时，从该步起列为争议（`state=disputed`），返回最后一处无争议保管场馆；争议分支上的后续单据继续保留。这也覆盖“较早只有一张合格后继、后来补来另一张”的情形。
+- 馆员可对争议节点裁决一张合格后继并记下原因；裁决后该前序单下只承认选中去向，其他去向及其后续单据标记 `on_deselected_branch` 供核查。裁决不可更改，随后沿选中分支按相同规则继续判断。
+
+### 7.2 外运放行凭据
+
+- 馆员可为一件**当前无争议**作品向其保管场馆签发外运放行凭据；同一作品同一时刻至多一张待用（`active`）凭据。
+- 只有凭据上的保管场馆可核销，且只能核销一次；已核销（`redeemed`）事实永久可查。
+- 凭据签发时记录当时有效路径的 `path_fingerprint`。此后只要有效保管路径发生任何变化，或作品进入争议，尚未核销的凭据立即置为 `voided`；**即使之后裁决恢复到原路径，旧凭据也不恢复**。失效原因记为 `PATH_CHANGED` 或 `DISPUTE_OPENED`。
+- 放行只记录正式外运的授权与核销；线下纸单交接仍照常收录，凭据失效不影响单据上报与核查。
+
+### 7.3 馆员接口（librarian 令牌）
+
+| 方法与路径 | 作用 |
+|---|---|
+| `POST /api/admin/venues` | 登记场馆办理身份，默认一次性返回场馆令牌（`issue_token:false` 可只登记） |
+| `GET /api/admin/venues` | 列出场馆及登记作品数、凭据数 |
+| `POST /api/admin/tour-works` | 登记巡展作品（`work_id`、`logistics_number`、`start_venue_id`、`intake_number`） |
+| `GET /api/admin/tour-works` | 全部巡展作品的保管摘要 |
+| `GET /api/admin/tour-works/{work_id}` | 单作品全量视图：有效路径、争议、全部交接配对与原始上报、裁决、放行凭据 |
+| `POST /api/admin/tour-works/{work_id}/adjudications/{node_ref}` | 对争议节点裁决；body：`chosen_paper_number`、`reason`；`node_ref` 为 `intake:<单号>` 或 `handoff:<纸单号>` |
+| `POST /api/admin/tour-works/{work_id}/release-permits` | 签发一张待用外运放行凭据 |
+| `GET /api/admin/release-permits?work_id=&venue_id=` | 凭据查询，可按作品/场馆过滤 |
+
+### 7.4 场馆自身接口（venue 令牌，场馆身份由令牌决定）
+
+| 方法与路径 | 作用 |
+|---|---|
+| `POST /api/venues/me/handoff-reports` | 上报一张纸单；只有本单发出方或其指定接收方可上报 |
+| `GET /api/venues/me/handoffs` | 本站参与（上报、发出或接收）的全部交接上报 |
+| `GET /api/venues/me/custody` | 本站当前无争议保管的作品 |
+| `GET /api/venues/me/release-permits` | 本馆的放行凭据（含待用、失效、已核销） |
+| `POST /api/venues/me/release-permits/{permit_id}/redeem` | 保管场馆核销一次凭据 |
+
+上报请求体示例：
+
+```json
+{
+  "work_id": "w-lantern",
+  "paper_number": "ZD-201",
+  "sender_venue_id": "v-center",
+  "destination_venue_id": "v-east",
+  "predecessor_ref": "RK-100"
+}
+```
+
+`predecessor_ref` 可填起始入库单号或上一张交接纸单号；无前序时可省略或传 `null`，单据先以“待核查”收录。响应带 `match_state`、`qualified`、`on_active_path`、`on_deselected_branch`，以及本次上报触发失效的 `voided_permit_ids`。
+
+### 7.5 权限边界、并发与重启
+
+- 场馆令牌只能访问本站参与的单据、本站无争议保管的作品和本馆凭据；不能访问馆员对应表或其他场馆数据。参观团（group）和作者（author）令牌的图录权限保持原样，二者均不能访问物流接口。
+- 所有补报、裁决、签发与核销都在 SQLite `BEGIN IMMEDIATE` 写事务中执行，写锁把并发事务排成一个完整先后顺序；每个写操作在全局 `events.seq` 中留痕，可经 `GET /api/admin/events` 审计。
+- 全部状态落在 SQLite；重启后上报凭据、配对结果、裁决、保管路径、凭据状态与事件顺序继续有效。旧版本数据库首次启动时自动迁移：`tokens` 表加入 `venue` 角色与 `venue_id` 列，既有令牌不受影响。
+
+## 8. 文件结构
 
 ```text
-catalog_service.py          # HTTP 服务、SQLite schema、推理、幂等和并发逻辑
-examples/demo.py             # 端到端复跑示例（自动启停服务、重启和并发）
-examples/demo.sh            # demo.py 的 shell 入口
-tests/test_catalog.py       # 算法、HTTP、幂等、边界、并发和重启测试
-README.md                   # 本文档
+catalog_service.py            # HTTP 服务、SQLite schema、图录推理与物流保管推理、幂等和并发逻辑
+examples/demo.py              # 图录端到端复跑示例（自动启停服务、重启和并发）
+examples/demo.sh             # demo.py 的 shell 入口
+examples/logistics_demo.py    # 巡展物流乱序补报、争议裁决与凭据失效端到端示例
+examples/logistics_demo.sh    # logistics_demo.py 的 shell 入口
+tests/test_catalog.py         # 图录算法、HTTP、幂等、边界、并发和重启测试
+tests/test_logistics.py       # 物流保管推理、配对状态、争议裁决、凭据生命周期、迁移和并发测试
+README.md                     # 本文档
 ```
 
 数据库默认路径为当前目录的 `catalog.db`，也可用 `--db` 或 `CATALOG_DB` 指定。WAL 文件和 `*-shm` 文件是 SQLite 正常运行文件；删除主数据库前应先停止服务。
